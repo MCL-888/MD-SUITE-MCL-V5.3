@@ -147,7 +147,7 @@ export default function App() {
             </div>
             <div style={{flex: 1, minWidth: 0}}>
               <div className="head-font" style={{fontSize: '22px', fontWeight: 800, letterSpacing: '.5px'}}>
-                MD SUITE MCL V3
+                MD SUITE MCL V5.3
               </div>
               <div style={{fontSize: '12.5px', color: '#93C5FD', fontWeight: 500}}>
                 Refacciones MD · Acceso y Activación Local
@@ -212,7 +212,7 @@ export default function App() {
               style={{width: '100%', marginBottom: '8px'}}
               onClick={() => w().submitLogin?.()}
             >
-              Entrar a MD SUITE MCL V3
+              Entrar a MD SUITE MCL V5.3
             </button>
             <div className="grid-2">
               <button type="button" className="btn btn-sec" onClick={() => w().startDemoSession?.()}>
@@ -344,7 +344,7 @@ export default function App() {
               <ChristmasHat idPrefix="top" />
             </div>
             <div style={{minWidth: 0}}>
-              <div className="brand-title">MD SUITE MCL V3</div>
+              <div className="brand-title">MD SUITE MCL V5.3</div>
               <div className="brand-subrow">
                 <span id="topUserBadge" className="user-pill">
                   Local

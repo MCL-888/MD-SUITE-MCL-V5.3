@@ -1,5 +1,5 @@
 /* ============================================================================
-   MD SUITE MCL V3 - MOTOR LOCAL / OFFLINE PARA NAVEGADOR Y PWA iOS SAFARI
+   MD SUITE MCL V5.3 - MOTOR LOCAL / OFFLINE PARA NAVEGADOR Y PWA iOS SAFARI
 ============================================================================ */
 
 import {
@@ -8637,7 +8637,7 @@ async function copyTxt(){
     openModal(`
       <div class="sec-head"><h3 class="sec-title">INFORMACIÓN DE LA APLICACIÓN</h3><button class="btn btn-sec btn-sm" onclick="closeModal()">✕</button></div>
       <div class="subcard">
-        <div style="display:flex;justify-content:space-between"><span>Nombre</span><b>MD SUITE MCL V3</b></div><div class="divider"></div>
+        <div style="display:flex;justify-content:space-between"><span>Nombre</span><b>MD SUITE MCL V5.3</b></div><div class="divider"></div>
         <div style="display:flex;justify-content:space-between"><span>Marca</span><b>Refacciones MD</b></div><div class="divider"></div>
         <div style="display:flex;justify-content:space-between"><span>Usuario Activo</span><b class="mono">${esc(activeUserSignature())}</b></div><div class="divider"></div>
         <div style="display:flex;justify-content:space-between"><span>Asesor Asignado</span><b>${esc(formatActiveAdvisorLabel())}</b></div><div class="divider"></div>
@@ -8744,7 +8744,7 @@ async function copyTxt(){
     (window as any)._genMsg = msg;
     (window as any)._genDoc = {
       title: 'Llave de Activación Autorizada',
-      subtitle: 'Credencial de Acceso · MD SUITE MCL V3',
+      subtitle: 'Credencial de Acceso · MD SUITE MCL V5.3',
       badge: u,
       filenameBase: buildDocFilename('LLA', u),
       text: msg,

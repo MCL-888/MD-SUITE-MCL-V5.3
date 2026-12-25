@@ -423,7 +423,7 @@ export function renderSharePngDataUrl(doc: ShareDocPayload): {dataUrl: string; f
   const textX = badgeX + 70;
   ctx.fillStyle = '#38BDF8';
   ctx.font = `800 12px ${FONT_BODY}`;
-  ctx.fillText('REFACCIONES MD  ·  MD SUITE MCL V3', textX, cardTop + 32);
+  ctx.fillText('REFACCIONES MD  ·  MD SUITE MCL V5.3', textX, cardTop + 32);
 
   ctx.fillStyle = '#FFFFFF';
   ctx.font = `800 26px ${FONT_HEAD}`;
@@ -672,7 +672,7 @@ export function renderSharePngDataUrl(doc: ShareDocPayload): {dataUrl: string; f
 
   ctx.textAlign = 'right';
   ctx.font = `700 11.5px ${FONT_BODY}`;
-  ctx.fillText('MD SUITE MCL V3 · Refacciones MD', INNER_X + INNER_W, y + 25);
+  ctx.fillText('MD SUITE MCL V5.3 · Refacciones MD', INNER_X + INNER_W, y + 25);
 
   return {
     dataUrl: canvas.toDataURL('image/png', 1.0),
@@ -741,7 +741,7 @@ export async function generateSharePdfBlob(doc: ShareDocPayload): Promise<{blob:
   pdf.setTextColor(56, 189, 248);
   pdf.setFont('helvetica', 'bold');
   pdf.setFontSize(7.5);
-  pdf.text('REFACCIONES MD  ·  MD SUITE MCL V3', tx, margin + 7.5);
+  pdf.text('REFACCIONES MD  ·  MD SUITE MCL V5.3', tx, margin + 7.5);
 
   pdf.setTextColor(255, 255, 255);
   pdf.setFont('helvetica', 'bold');
