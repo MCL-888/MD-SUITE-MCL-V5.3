@@ -20,13 +20,36 @@ export default defineConfig(() => {
           name: 'MD SUITE MCL V5.3 · Refacciones MD',
           short_name: 'MD Suite',
           description:
-            'Suite operativa offline para existencias, cobranza, envíos, ventas y cartera de Refacciones MD.',
+            'Suite operativa offline para asesor, existencias, cobranza, envíos, ventas y cartera de Refacciones MD.',
           theme_color: '#091E3A',
           background_color: '#091E3A',
           display: 'standalone',
-          orientation: 'portrait-primary',
+          orientation: 'any',
           start_url: './',
           scope: './',
+          shortcuts: [
+            {
+              name: 'Asesor · Control Entregas',
+              short_name: 'Asesor',
+              description: 'Abrir tablero de entregas del asesor',
+              url: './?tab=asesor',
+              icons: [{src: 'pwa-192x192.png', sizes: '192x192', type: 'image/png'}],
+            },
+            {
+              name: 'Existencias',
+              short_name: 'Existencias',
+              description: 'Consultar inventario disponible',
+              url: './?tab=existencias',
+              icons: [{src: 'pwa-192x192.png', sizes: '192x192', type: 'image/png'}],
+            },
+            {
+              name: 'Cobranza',
+              short_name: 'Cobranza',
+              description: 'Revisar cobranza y envíos de correo',
+              url: './?tab=cobranza',
+              icons: [{src: 'pwa-192x192.png', sizes: '192x192', type: 'image/png'}],
+            },
+          ],
           icons: [
             {
               src: 'pwa-192x192.png',
@@ -73,7 +96,7 @@ export default defineConfig(() => {
               options: {
                 cacheName: 'gstatic-fonts-cache',
                 expiration: {
-                  maxEntries: 10,
+                  maxEntries: 30,
                   maxAgeSeconds: 60 * 60 * 24 * 365,
                 },
                 cacheableResponse: {
@@ -84,7 +107,7 @@ export default defineConfig(() => {
           ],
         },
         devOptions: {
-          enabled: true,
+          enabled: false,
           type: 'module',
         },
       }),

@@ -19,21 +19,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({compact = fal
         type="button"
         onClick={install}
         title="Instalar aplicación MD Suite"
-        style={{
-          display: 'inline-flex',
-          alignItems: 'center',
-          gap: '6px',
-          minHeight: compact ? '38px' : '42px',
-          padding: compact ? '0 10px' : '0 14px',
-          borderRadius: '999px',
-          border: '1px solid rgba(56,189,248,0.55)',
-          background: 'linear-gradient(135deg, #0B5ED7, #0096C7)',
-          color: '#FFFFFF',
-          fontSize: '12px',
-          fontWeight: 800,
-          cursor: 'pointer',
-          whiteSpace: 'nowrap',
-        }}
+        className={`pwa-install-btn${compact ? ' compact' : ''}`}
       >
         <span>📲</span>
         <span>{compact ? 'Instalar' : 'Instalar App'}</span>
@@ -48,21 +34,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({compact = fal
           type="button"
           onClick={() => setShowIOSGuide(true)}
           title="Agregar a Pantalla de Inicio en iOS Safari"
-          style={{
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: '6px',
-            minHeight: compact ? '38px' : '42px',
-            padding: compact ? '0 10px' : '0 14px',
-            borderRadius: '999px',
-            border: '1px solid rgba(56,189,248,0.5)',
-            background: 'rgba(11,94,215,0.28)',
-            color: '#E0F2FE',
-            fontSize: '12px',
-            fontWeight: 800,
-            cursor: 'pointer',
-            whiteSpace: 'nowrap',
-          }}
+          className={`pwa-install-btn ios${compact ? ' compact' : ''}`}
         >
           <span>📲</span>
           <span>{compact ? 'iOS App' : 'Instalar en iOS'}</span>
@@ -70,31 +42,30 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({compact = fal
 
         {showIOSGuide && (
           <div className="modal-backdrop" onClick={(e) => e.target === e.currentTarget && setShowIOSGuide(false)}>
-            <div className="modal-card" style={{maxWidth: '400px'}}>
+            <div className="modal-card pwa-ios-modal-card">
               <div className="sec-head">
                 <h3 className="sec-title">Instalar MD Suite en iPhone / iPad</h3>
                 <button type="button" className="btn btn-sec btn-sm" onClick={() => setShowIOSGuide(false)}>
                   ✕
                 </button>
               </div>
-              <p style={{fontSize: '13.5px', lineHeight: 1.5, color: 'var(--text)', margin: '0 0 12px 0'}}>
+              <p className="pwa-ios-desc">
                 Para instalar esta aplicación y usarla sin conexión desde tu pantalla de inicio:
               </p>
-              <div className="subcard" style={{fontSize: '13px', lineHeight: 1.55}}>
-                <div>
+              <div className="subcard pwa-ios-steps">
+                <div className="pwa-ios-step">
                   1. Toca el botón <strong>Compartir</strong> (cuadro con flecha hacia arriba) en la barra de Safari.
                 </div>
-                <div style={{marginTop: '6px'}}>
+                <div className="pwa-ios-step">
                   2. Desplázate hacia abajo y toca <strong>Agregar a inicio</strong>.
                 </div>
-                <div style={{marginTop: '6px'}}>
+                <div className="pwa-ios-step">
                   3. Toca <strong>Agregar</strong> en la esquina superior derecha.
                 </div>
               </div>
               <button
                 type="button"
-                className="btn btn-pri"
-                style={{width: '100%', marginTop: '8px'}}
+                className="btn btn-pri pwa-ios-done-btn"
                 onClick={() => setShowIOSGuide(false)}
               >
                 Entendido

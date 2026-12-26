@@ -21,6 +21,18 @@ import {
   type ShareDocPayload,
 } from './shareDocument';
 import {
+  ASESOR_MONTH_NAMES,
+  ASESOR_STATUS_META,
+  ASESOR_STATUS_ORDER,
+  buildAsesorAppsScriptCode,
+  buildAsesorExcelWorkbook,
+  normalizeAsesorStatus,
+  statusLabelFromKey,
+  type AsesorExcelPayloadRow,
+  type AsesorLedgerRow,
+  type AsesorStatus,
+} from './asesorHelpers';
+import {
   getSoundPrefs,
   playButtonClickSound,
   playTabSwitchSound,
@@ -73,10 +85,13 @@ export function initMdSuite() {
     WORKSPACE: 'md5_workspace_snapshot',
     MAIL_LOG: 'md5_mail_dispatch_log',
     MAIL_LOG_META: 'md5_mail_dispatch_meta',
+    ASESOR_LEDGER: 'md5_asesor_ledger',
+    ASESOR_LEDGER_META: 'md5_asesor_ledger_meta',
   };
   let isDriveSyncing = false;
   let isMailLogSyncing = false;
   let isClientsSyncing = false;
+  let isAsesorCloudSyncing = false;
 
   // ---------- Datos Iniciales Precargados (3 Clientes de Ejemplo + Muestras) ----------
   const DEFAULT_CLIENTS = (
@@ -151,8 +166,21 @@ export function initMdSuite() {
 
   // ---------- Estado Global en Memoria + Persistencia Local ----------
   const State: any = {
-    tab: 'existencias',
+    tab: 'asesor',
     themeMode: localStorage.getItem(LS_KEYS.THEME) || 'AUTO',
+    asesorSub: 'CONTROL',
+    asesorMonth: '',
+    asesorFilterStatus: 'ALL',
+    asesorSearch: '',
+    asesorLedger: [] as AsesorLedgerRow[],
+    asesorMeta: {
+      seq: 1,
+      lastCloudSyncAt: '',
+      lastCloudStatus: '',
+      sheetUrl: '',
+      lastBackupAt: '',
+      pendingSync: false,
+    },
     auth: {activated: false, loggedIn: false, isDemo: false, demoExpiresAt: 0, fullName: '', email: '', username: '', advisorName: '', pinHash: '', activationKey: ''},
     mdusSeq: 1,
     clients: [],
@@ -587,7 +615,7 @@ export function initMdSuite() {
       };
     });
   }
-  const VALID_WORKSPACE_TABS = new Set(['existencias', 'cobranza', 'envios', 'ventas', 'clientes', 'cargas']);
+  const VALID_WORKSPACE_TABS = new Set(['asesor', 'existencias', 'cobranza', 'envios', 'ventas', 'clientes', 'cargas']);
   let _wsSaveTimer: any = null;
   let _wsBooting = false;
   let _lastTabScrollTop = 0;
@@ -713,7 +741,11 @@ export function initMdSuite() {
     return {
       v: 1,
       savedAt: Date.now(),
-      tab: VALID_WORKSPACE_TABS.has(State.tab) ? State.tab : 'existencias',
+      tab: VALID_WORKSPACE_TABS.has(State.tab) ? State.tab : 'asesor',
+      asesorSub: State.asesorSub || 'CONTROL',
+      asesorMonth: State.asesorMonth || '',
+      asesorFilterStatus: State.asesorFilterStatus || 'ALL',
+      asesorSearch: State.asesorSearch || '',
       scrollTop: Math.max(0, Math.round(scrollTop || 0)),
       exSub: State.exSub,
       exExpressQ: State.exExpressQ,
@@ -823,6 +855,10 @@ export function initMdSuite() {
       const ws = JSON.parse(raw);
       if (!ws || typeof ws !== 'object') return;
       if (typeof ws.tab === 'string' && VALID_WORKSPACE_TABS.has(ws.tab)) State.tab = ws.tab;
+      if (typeof ws.asesorSub === 'string') State.asesorSub = ws.asesorSub;
+      if (typeof ws.asesorMonth === 'string' && /^\d{4}-\d{2}$/.test(ws.asesorMonth)) State.asesorMonth = ws.asesorMonth;
+      if (typeof ws.asesorFilterStatus === 'string') State.asesorFilterStatus = ws.asesorFilterStatus;
+      if (typeof ws.asesorSearch === 'string') State.asesorSearch = ws.asesorSearch;
       if (typeof ws.scrollTop === 'number' && Number.isFinite(ws.scrollTop)) {
         _pendingRestoreScrollTop = Math.max(0, ws.scrollTop);
         _lastTabScrollTop = _pendingRestoreScrollTop;
@@ -904,6 +940,18 @@ export function initMdSuite() {
     } catch {
       // Ignore corrupt workspace snapshot and fall back cleanly
     } finally {
+      try {
+        const sp = new URLSearchParams(window.location.search);
+        const qTab = String(sp.get('tab') || '').trim().toLowerCase();
+        if (qTab && VALID_WORKSPACE_TABS.has(qTab)) {
+          State.tab = qTab;
+          sp.delete('tab');
+          const nextSearch = sp.toString();
+          window.history.replaceState(null, '', window.location.pathname + (nextSearch ? `?${nextSearch}` : '') + window.location.hash);
+        }
+      } catch {
+        // Ignore invalid URL query params
+      }
       _wsBooting = false;
     }
   }
@@ -952,9 +1000,6 @@ export function initMdSuite() {
       finHub: 'Sin carga (Drive o manual)',
       cliUpdated: `Precargada (${State.clients.length} clientes de ejemplo)`,
       cliLastAdded: '—',
-      extraCob: 'Sucursal',
-      extraEnv: 'Sucursal',
-      extraVen: 'Sucursal',
       detCob: [],
       detEnv: [],
       detVen: [],
@@ -989,9 +1034,25 @@ export function initMdSuite() {
       lastPayMethod: 'Transferencia',
       ...(savedMailLogMeta && typeof savedMailLogMeta === 'object' ? savedMailLogMeta : {}),
     };
+    const savedAsesorLedger = readJ(LS_KEYS.ASESOR_LEDGER, []);
+    State.asesorLedger = Array.isArray(savedAsesorLedger) ? savedAsesorLedger : [];
+    const savedAsesorMeta = readJ(LS_KEYS.ASESOR_LEDGER_META, null);
+    State.asesorMeta = {
+      seq: 1,
+      lastCloudSyncAt: '',
+      lastCloudStatus: '',
+      sheetUrl: '',
+      lastBackupAt: '',
+      pendingSync: false,
+      ...(savedAsesorMeta && typeof savedAsesorMeta === 'object' ? savedAsesorMeta : {}),
+    };
+    if (!State.asesorMonth || !/^\d{4}-\d{2}$/.test(State.asesorMonth)) {
+      State.asesorMonth = currentYM();
+    }
     syncDefaultDates(true);
     if (!State.mailLogDayReportDate) State.mailLogDayReportDate = todayISO();
     restoreWorkspaceSnapshot();
+    reconcileAsesorLedger(false);
     syncAndroidWidget();
   }
   function computeGlobalVentasWidgetPayload() {
@@ -1619,6 +1680,11 @@ export function initMdSuite() {
   // ---------- Navegación ----------
   const NAV_TABS = [
     {
+      id: 'asesor',
+      label: 'Asesor',
+      svg: '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M3 13h4v8H3v-8zm7-6h4v14h-4V7zm7-4h4v18h-4V3z"/></svg>',
+    },
+    {
       id: 'existencias',
       label: 'Existencias',
       svg: '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M15.5,14h-0.79l-0.28,-0.27A6.471,6.471 0,0 0,16 9.5A6.5,6.5 0,1 0,9.5 16c1.61,0 3.09,-0.59 4.23,-1.57l0.27,0.28v0.79l5,4.99L20.49,19l-4.99,-5zM9.5,14C7.01,14 5,11.99 5,9.5S7.01,5 9.5,5S14,7.01 14,9.5S11.99,14 9.5,14z"/></svg>',
@@ -1708,10 +1774,7 @@ export function initMdSuite() {
       sorted.map((c) => `<option value="${esc(c.code)}" ${selected === c.code ? 'selected' : ''}>${esc(c.name)} · ${esc(c.code)}</option>`).join('')
     );
   }
-  function parseExtraList(csv: string) {
-    const a = String(csv || '').split(/[,;\n]+/).map((s) => s.trim()).filter(Boolean);
-    return a.length ? a : ['Sucursal'];
-  }
+  const DEFAULT_EXTRA_COLS = ['Sucursal'];
   function extractExtraCols(rowObj: Record<string, any>, wanted: string[]) {
     const out: Record<string, string> = {};
     const entries = Object.entries(rowObj).map(([k, v]) => [norm(k), String(v ?? '').trim()]);
@@ -1735,6 +1798,9 @@ export function initMdSuite() {
     const root = document.getElementById('tabContent');
     if (!root) return;
     switch (State.tab) {
+      case 'asesor':
+        root.innerHTML = renderAsesor();
+        break;
       case 'existencias':
         root.innerHTML = renderExistencias();
         break;
@@ -1755,6 +1821,901 @@ export function initMdSuite() {
         break;
     }
     scheduleWorkspaceSave();
+  }
+
+  /* ============================================================================
+     0. MÓDULO ASESOR · CONTROL DE ENTREGAS ACUMULATIVO + TABLERO VISUAL
+     - Nunca borra ni sobrescribe entregas previas (consecutivo fijo por Nº Doc)
+     - Estatus automáticos: Nuevo -> Enviado -> Pagado -> Paquetería enviada
+     - Estatus manuales: Plan Piso / Crédito, Revisar, Cancelado (respetados)
+     - Tiempos hábiles: Gen.->Pago (meta 48h L-V 8-18), Conf. Finanzas->Guía (Almacén)
+     - Respaldo Google Sheets (bidireccional) + snapshot diario 9:00 p.m.
+  ============================================================================ */
+  const ASESOR_PAY_SLA_HOURS = 48;
+
+  function normAsesorDocKey(v: any): string {
+    return String(v ?? '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+  }
+  function getAsesorAdvisorName(): string {
+    return String(State.auth?.advisorName || State.auth?.fullName || State.auth?.username || 'Asesor').trim();
+  }
+  function persistAsesorLedger(markPending = false) {
+    if (markPending) State.asesorMeta.pendingSync = true;
+    saveKey(LS_KEYS.ASESOR_LEDGER, State.asesorLedger);
+    saveKey(LS_KEYS.ASESOR_LEDGER_META, State.asesorMeta);
+  }
+  function getAsesorNextSeq(): number {
+    let maxSeq = Math.max(0, (Number(State.asesorMeta?.seq) || 1) - 1);
+    for (const r of State.asesorLedger || []) {
+      const s = Number(r?.seq) || 0;
+      if (s > maxSeq) maxSeq = s;
+    }
+    const next = maxSeq + 1;
+    State.asesorMeta.seq = next + 1;
+    return next;
+  }
+  function getAsesorRowStartMs(docDate: string): number {
+    const iso = excelDateToISO(docDate);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(iso)) {
+      const [y, m, d] = iso.split('-').map(Number);
+      return new Date(y, m - 1, d, 8, 0, 0, 0).getTime();
+    }
+    return NaN;
+  }
+  function computeAsesorPayMetrics(row: AsesorLedgerRow): {hours: number | null; overdue: boolean; label: string; cls: string} {
+    const exempt = row.status === 'CANCELADO' || row.status === 'PLAN_PISO';
+    const startMs = getAsesorRowStartMs(row.docDate);
+    if (!Number.isFinite(startMs)) {
+      return {hours: null, overdue: false, label: 'Sin fecha', cls: ''};
+    }
+    const endMs = row.paySentAt ? new Date(row.paySentAt).getTime() : Date.now();
+    const validEndMs = Number.isFinite(endMs) ? endMs : Date.now();
+    const hrs = Math.round(calcBusinessHoursBetween(startMs, validEndMs, 'FINANCE') * 10) / 10;
+    const overdue = !exempt && hrs > ASESOR_PAY_SLA_HOURS && !row.paySentAt;
+    const paidLate = !exempt && hrs > ASESOR_PAY_SLA_HOURS && !!row.paySentAt;
+    const label = `${formatEffectiveHours(hrs)} háb.${row.paySentAt ? '' : ' (en curso)'}`;
+    if (exempt) return {hours: hrs, overdue: false, label: row.status === 'PLAN_PISO' ? 'Exento · Plan Piso' : 'Cancelada', cls: ''};
+    if (overdue) return {hours: hrs, overdue: true, label: `⚠️ ${formatEffectiveHours(hrs)} (>48h)`, cls: 'err'};
+    if (paidLate) return {hours: hrs, overdue: false, label: `Pagado en ${formatEffectiveHours(hrs)}`, cls: 'warn'};
+    if (row.paySentAt) return {hours: hrs, overdue: false, label: `Pago en ${formatEffectiveHours(hrs)}`, cls: 'ok'};
+    return {hours: hrs, overdue: false, label: `En curso ${formatEffectiveHours(hrs)}`, cls: hrs >= 36 ? 'warn' : ''};
+  }
+  function computeAsesorGuideMetrics(row: AsesorLedgerRow): {hours: number | null; label: string; cls: string} {
+    if (!row.guideDate) {
+      if (row.finConfirmed) {
+        const refMs = row.finConfirmAt
+          ? new Date(row.finConfirmAt).getTime()
+          : row.finCutDate
+            ? getAsesorRowStartMs(row.finCutDate)
+            : row.paySentAt
+              ? new Date(row.paySentAt).getTime()
+              : NaN;
+        if (Number.isFinite(refMs)) {
+          const hrs = Math.round(calcBusinessHoursBetween(refMs, Date.now(), 'WAREHOUSE') * 10) / 10;
+          return {
+            hours: hrs,
+            label: `Sin guía (${formatEffectiveHours(hrs)} alm.)`,
+            cls: hrs > 48 ? 'err' : hrs > 24 ? 'warn' : '',
+          };
+        }
+      }
+      return {hours: null, label: 'Pend. guía', cls: ''};
+    }
+    const startMs = row.finConfirmAt
+      ? new Date(row.finConfirmAt).getTime()
+      : row.finCutDate
+        ? getAsesorRowStartMs(row.finCutDate)
+        : row.paySentAt
+          ? new Date(row.paySentAt).getTime()
+          : NaN;
+    const guideIso = excelDateToISO(row.guideDate);
+    if (!Number.isFinite(startMs) || !/^\d{4}-\d{2}-\d{2}$/.test(guideIso)) {
+      return {hours: null, label: `Guía ${formatDMY(row.guideDate)}`, cls: 'ok'};
+    }
+    const [y, m, d] = guideIso.split('-').map(Number);
+    const endMs = new Date(y, m - 1, d, 18, 0, 0, 0).getTime();
+    const hrs = Math.round(calcBusinessHoursBetween(startMs, Math.max(startMs, endMs), 'WAREHOUSE') * 10) / 10;
+    return {
+      hours: hrs,
+      label: `Guía en ${formatEffectiveHours(hrs)} alm.`,
+      cls: hrs > 48 ? 'err' : hrs > 24 ? 'warn' : 'ok',
+    };
+  }
+  function advanceAutoStatus(row: AsesorLedgerRow, candidate: AsesorStatus, stampIso: string): boolean {
+    if (row.statusOrigin === 'MANUAL') return false;
+    const curRank = ASESOR_STATUS_META[row.status]?.autoRank || 0;
+    const nextRank = ASESOR_STATUS_META[candidate]?.autoRank || 0;
+    if (nextRank > curRank) {
+      row.status = candidate;
+      row.statusOrigin = 'AUTO';
+      row.updatedAt = stampIso;
+      row.editedIn = 'APP';
+      return true;
+    }
+    return false;
+  }
+  function findOrCreateAsesorRowFromDoc(d: any, cMap: Map<string, string>, nowIso: string): {row: AsesorLedgerRow; isNew: boolean} | null {
+    const docNum = String(d?.docNumber || '').trim();
+    const docKey = normAsesorDocKey(docNum);
+    if (!docKey) return null;
+    const existing = (State.asesorLedger || []).find((r: AsesorLedgerRow) => r.docKey === docKey);
+    const cliCode = String(d?.clientCode || '').trim().toUpperCase();
+    const branch = String(d?.extraCols?.Sucursal || d?.extraCols?.SUCURSAL || '').trim();
+    if (existing) {
+      let changed = false;
+      if (!existing.clientName && (cMap.get(cliCode) || d?.clientName)) {
+        existing.clientName = cMap.get(cliCode) || String(d.clientName || '');
+        changed = true;
+      }
+      if (!existing.branch && branch) {
+        existing.branch = branch;
+        changed = true;
+      }
+      if (!existing.reference && d?.reference) {
+        existing.reference = String(d.reference).trim();
+        changed = true;
+      }
+      if (!existing.amount && Number(d?.amount) > 0) {
+        existing.amount = Number(d.amount);
+        changed = true;
+      }
+      if (changed) existing.updatedAt = nowIso;
+      return {row: existing, isNew: false};
+    }
+    const row: AsesorLedgerRow = {
+      seq: getAsesorNextSeq(),
+      docKey,
+      docNumber: docNum,
+      serie: String(d?.serie || '').trim().toUpperCase(),
+      clientCode: cliCode,
+      clientName: cMap.get(cliCode) || String(d?.clientName || cliCode || '').trim(),
+      branch,
+      docDate: excelDateToISO(d?.docDate || todayISO()) || todayISO(),
+      amount: Number(d?.amount) || 0,
+      reference: String(d?.reference || '').trim(),
+      status: 'NUEVO',
+      statusOrigin: 'AUTO',
+      sentClientAt: '',
+      paySentAt: '',
+      payMethod: '',
+      finConfirmed: false,
+      finCutDate: '',
+      finConfirmAt: '',
+      factura: '',
+      finRef: '',
+      guide: '',
+      carrier: '',
+      guideDate: '',
+      notes: '',
+      updatedAt: nowIso,
+      editedIn: 'APP',
+    };
+    State.asesorLedger.push(row);
+    return {row, isNew: true};
+  }
+  function reconcileAsesorLedger(saveChanges = true): {added: number; updated: number} {
+    if (!Array.isArray(State.asesorLedger)) State.asesorLedger = [];
+    const nowIso = new Date().toISOString();
+    const cMap = new Map<string, string>((State.clients || []).map((c: any) => [String(c.code || '').toUpperCase(), String(c.name || '')]));
+    let added = 0;
+    let updated = 0;
+
+    // 1) Ingestar entregas de Por Cobrar de clientes asignados (solo anexar nuevas, nunca borrar)
+    for (const d of State.receivables || []) {
+      const cli = String(d?.clientCode || '').trim().toUpperCase();
+      if (cMap.size > 0 && !cMap.has(cli)) continue;
+      const res = findOrCreateAsesorRowFromDoc(d, cMap, nowIso);
+      if (!res) continue;
+      if (res.isNew) added++;
+    }
+
+    // 2) Cruzar con Concentrado de Envíos de Pago (mailLog) -> Estatus Pagado + fecha envío de pago
+    const mailByDoc = new Map<string, any>();
+    for (const entry of State.mailLog || []) {
+      const entryIso = (() => {
+        const ms = getMailLogStartMs(entry);
+        return Number.isFinite(ms) ? new Date(ms).toISOString() : String(entry.updatedAt || nowIso);
+      })();
+      for (const it of entry.items || []) {
+        const dk = normAsesorDocKey(it?.docNumber);
+        if (!dk) continue;
+        const prev = mailByDoc.get(dk);
+        if (!prev || entryIso < prev.entryIso) {
+          mailByDoc.set(dk, {entry, entryIso, item: it});
+        }
+      }
+    }
+
+    // 3) Cruzar con Corte de Finanzas
+    const finByDoc = new Map<string, any>();
+    for (const fr of State.finanzas || []) {
+      const st = norm(fr?.status);
+      if (/(rechaz|cancel|pendient|sin\s*confirm|no\s*acred|devuelt)/.test(st)) continue;
+      const dk = normAsesorDocKey(fr?.docNumber);
+      if (dk) finByDoc.set(dk, fr);
+      const fk = normAsesorDocKey(fr?.factura);
+      if (fk && fk !== dk) finByDoc.set(fk, fr);
+    }
+
+    // 4) Cruzar con Reporte de Envíos (Guías)
+    const shipIdx = buildShipmentDeliveryIndex();
+
+    for (const row of State.asesorLedger as AsesorLedgerRow[]) {
+      let changed = false;
+      const mlHit = mailByDoc.get(row.docKey);
+      if (mlHit) {
+        if (!row.paySentAt) {
+          row.paySentAt = mlHit.entryIso;
+          changed = true;
+        }
+        if (!row.payMethod && mlHit.entry?.payMethod) {
+          row.payMethod = String(mlHit.entry.payMethod);
+          changed = true;
+        }
+        if (mlHit.entry?.finConfirmed && !row.finConfirmed) {
+          row.finConfirmed = true;
+          row.finCutDate = excelDateToISO(mlHit.entry.finCutDate || '') || row.finCutDate;
+          row.finConfirmAt = row.finCutDate ? new Date(getAsesorRowStartMs(row.finCutDate)).toISOString() : nowIso;
+          changed = true;
+        }
+        if (advanceAutoStatus(row, 'PAGADO', nowIso)) changed = true;
+      }
+
+      const finHit = finByDoc.get(row.docKey) || (row.factura ? finByDoc.get(normAsesorDocKey(row.factura)) : null);
+      if (finHit) {
+        if (!row.finConfirmed) {
+          row.finConfirmed = true;
+          changed = true;
+        }
+        const fDate = excelDateToISO(finHit.date || '');
+        if (fDate && row.finCutDate !== fDate) {
+          row.finCutDate = fDate;
+          row.finConfirmAt = new Date(getAsesorRowStartMs(fDate)).toISOString();
+          changed = true;
+        }
+        if (finHit.factura && !row.factura) {
+          row.factura = String(finHit.factura).trim();
+          changed = true;
+        }
+        if (finHit.reference && !row.finRef) {
+          row.finRef = String(finHit.reference).trim();
+          changed = true;
+        }
+        if (finHit.notes && !row.notes) {
+          row.notes = String(finHit.notes).trim();
+          changed = true;
+        }
+        if (advanceAutoStatus(row, 'PAGADO', nowIso)) changed = true;
+      }
+
+      const shHit = findShipmentForDelivery(row.docNumber, row.clientCode, shipIdx);
+      if (shHit) {
+        const g = String(shHit.guide || '').trim();
+        const cr = String(shHit.carrier || '').trim();
+        const gd = excelDateToISO(shHit.shipDate || '');
+        if (g && row.guide !== g) {
+          row.guide = g;
+          changed = true;
+        }
+        if (cr && row.carrier !== cr) {
+          row.carrier = cr;
+          changed = true;
+        }
+        if (gd && row.guideDate !== gd) {
+          row.guideDate = gd;
+          changed = true;
+        }
+        if (advanceAutoStatus(row, 'PAQUETERIA_ENVIADA', nowIso)) changed = true;
+      }
+
+      if (changed) {
+        row.updatedAt = nowIso;
+        row.editedIn = 'APP';
+        updated++;
+      }
+    }
+
+    if (saveChanges && (added > 0 || updated > 0)) {
+      persistAsesorLedger(true);
+    }
+    return {added, updated};
+  }
+  function markAsesorDeliveriesSharedToClient(docs: any[]) {
+    if (!Array.isArray(docs) || !docs.length) return;
+    const nowIso = new Date().toISOString();
+    const cMap = new Map<string, string>((State.clients || []).map((c: any) => [String(c.code || '').toUpperCase(), String(c.name || '')]));
+    let touched = 0;
+    for (const d of docs) {
+      const res = findOrCreateAsesorRowFromDoc(d, cMap, nowIso);
+      if (!res) continue;
+      if (!res.row.sentClientAt) {
+        res.row.sentClientAt = nowIso;
+        touched++;
+      }
+      if (advanceAutoStatus(res.row, 'ENVIADO', nowIso)) touched++;
+      if (res.isNew) touched++;
+    }
+    if (touched > 0) {
+      persistAsesorLedger(true);
+    }
+  }
+  function buildAsesorExcelRows(): AsesorExcelPayloadRow[] {
+    return [...(State.asesorLedger || [])]
+      .sort((a: AsesorLedgerRow, b: AsesorLedgerRow) => (a.seq || 0) - (b.seq || 0))
+      .map((r: AsesorLedgerRow) => {
+        const pm = computeAsesorPayMetrics(r);
+        const gm = computeAsesorGuideMetrics(r);
+        return {
+          seq: r.seq,
+          docNumber: r.docNumber,
+          serie: r.serie,
+          clientCode: r.clientCode,
+          clientName: r.clientName,
+          branch: r.branch,
+          docDate: r.docDate,
+          amount: Number(r.amount) || 0,
+          reference: r.reference,
+          statusLabel: statusLabelFromKey(r.status),
+          statusOrigin: r.statusOrigin,
+          sentClientAt: r.sentClientAt,
+          paySentAt: r.paySentAt,
+          payElapsedHours: pm.hours === null ? '' : pm.hours,
+          overdue48h: pm.overdue,
+          finConfirmed: !!r.finConfirmed,
+          finCutDate: r.finCutDate,
+          factura: r.factura,
+          guide: r.guide,
+          carrier: r.carrier,
+          guideDate: r.guideDate,
+          guideElapsedHours: gm.hours === null ? '' : gm.hours,
+          notes: r.notes,
+          updatedAt: r.updatedAt,
+          editedIn: r.editedIn,
+        };
+      });
+  }
+  async function syncAsesorLedgerWithCloud(silent = false) {
+    if (isAsesorCloudSyncing) {
+      if (!silent) toast('Sincronización del tablero en curso...');
+      return;
+    }
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      State.asesorMeta.pendingSync = true;
+      State.asesorMeta.lastCloudStatus = 'Sin conexión (cambios guardados localmente)';
+      saveKey(LS_KEYS.ASESOR_LEDGER_META, State.asesorMeta);
+      if (!silent) toast('Sin internet: el tablero quedó guardado localmente y pendiente de respaldo.');
+      if (State.tab === 'asesor') renderTabContent();
+      return;
+    }
+    reconcileAsesorLedger(true);
+    isAsesorCloudSyncing = true;
+    if (!silent && State.tab === 'asesor') renderTabContent();
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timeoutId = controller ? setTimeout(() => controller.abort(), 30000) : null;
+    try {
+      const payloadRows = buildAsesorExcelRows();
+      const res = await fetch(DRIVE_SYNC_URL, {
+        method: 'POST',
+        headers: {'Content-Type': 'text/plain;charset=utf-8'},
+        body: JSON.stringify({
+          token: DRIVE_SYNC_TOKEN,
+          action: 'syncAsesorLedger',
+          rows: payloadRows,
+        }),
+        signal: controller?.signal,
+        cache: 'no-store',
+      });
+      const text = await res.text();
+      let data: any = null;
+      try {
+        data = JSON.parse(text);
+      } catch {
+        data = null;
+      }
+      if (!res.ok || !data || data.ok !== true) {
+        throw new Error(data?.error || data?.message || 'Actualiza el Script de Google Drive (botón ⚙️ Script Nube)');
+      }
+
+      // Merge bidirectional cloud edits back into local ledger (never delete local rows)
+      if (Array.isArray(data.rows)) {
+        const localByKey = new Map<string, AsesorLedgerRow>(
+          (State.asesorLedger || []).map((r: AsesorLedgerRow) => [r.docKey, r]),
+        );
+        let maxSeq = 0;
+        for (const cr of data.rows) {
+          const docKey = normAsesorDocKey(cr?.docNumber);
+          if (!docKey) continue;
+          const seq = Number(cr?.seq) || 0;
+          if (seq > maxSeq) maxSeq = seq;
+          const cloudSt = normalizeAsesorStatus(cr?.statusLabel);
+          const cloudOrigin = String(cr?.statusOrigin || 'AUTO').toUpperCase() === 'MANUAL' ? 'MANUAL' : 'AUTO';
+          const cloudTs = new Date(cr?.updatedAt || 0).getTime() || 0;
+          const existing = localByKey.get(docKey);
+          if (!existing) {
+            const addedRow: AsesorLedgerRow = {
+              seq: seq || maxSeq + 1,
+              docKey,
+              docNumber: String(cr.docNumber || '').trim(),
+              serie: String(cr.serie || '').trim(),
+              clientCode: String(cr.clientCode || '').trim().toUpperCase(),
+              clientName: String(cr.clientName || '').trim(),
+              branch: String(cr.branch || '').trim(),
+              docDate: excelDateToISO(cr.docDate || '') || todayISO(),
+              amount: Number(cr.amount) || 0,
+              reference: String(cr.reference || '').trim(),
+              status: cloudSt,
+              statusOrigin: cloudOrigin,
+              sentClientAt: String(cr.sentClientAt || ''),
+              paySentAt: String(cr.paySentAt || ''),
+              payMethod: '',
+              finConfirmed: !!cr.finConfirmed,
+              finCutDate: excelDateToISO(cr.finCutDate || ''),
+              finConfirmAt: cr.finCutDate ? new Date(getAsesorRowStartMs(excelDateToISO(cr.finCutDate))).toISOString() : '',
+              factura: String(cr.factura || '').trim(),
+              finRef: '',
+              guide: String(cr.guide || '').trim(),
+              carrier: String(cr.carrier || '').trim(),
+              guideDate: excelDateToISO(cr.guideDate || ''),
+              notes: String(cr.notes || '').trim(),
+              updatedAt: String(cr.updatedAt || new Date().toISOString()),
+              editedIn: 'NUBE',
+            };
+            State.asesorLedger.push(addedRow);
+            localByKey.set(docKey, addedRow);
+          } else {
+            const localTs = new Date(existing.updatedAt || 0).getTime() || 0;
+            if (seq > 0) existing.seq = seq;
+            if (cloudTs > localTs) {
+              existing.status = cloudSt;
+              existing.statusOrigin = cloudOrigin;
+              existing.notes = String(cr.notes ?? existing.notes).trim();
+              existing.factura = String(cr.factura ?? existing.factura).trim();
+              existing.guide = String(cr.guide ?? existing.guide).trim();
+              existing.carrier = String(cr.carrier ?? existing.carrier).trim();
+              existing.guideDate = excelDateToISO(cr.guideDate || existing.guideDate);
+              existing.branch = String(cr.branch ?? existing.branch).trim();
+              existing.updatedAt = String(cr.updatedAt || existing.updatedAt);
+              existing.editedIn = 'NUBE';
+            }
+          }
+        }
+        State.asesorMeta.seq = Math.max(Number(State.asesorMeta.seq) || 1, maxSeq + 1);
+      }
+
+      const stamp = nowStamp();
+      State.asesorMeta.pendingSync = false;
+      State.asesorMeta.lastCloudSyncAt = stamp;
+      State.asesorMeta.lastCloudStatus = `Sincronizado · ${stamp}`;
+      if (data.url) State.asesorMeta.sheetUrl = String(data.url);
+      persistAsesorLedger(false);
+      if (!silent) {
+        playUploadSuccessSound();
+        toast(`Google Sheets sincronizado (${State.asesorLedger.length} entregas · +${data.added || 0} nuevas)`);
+      }
+    } catch (e: any) {
+      State.asesorMeta.pendingSync = true;
+      const errMsg = e?.name === 'AbortError' ? 'Tiempo agotado' : e?.message || 'Error de conexión';
+      State.asesorMeta.lastCloudStatus = `Pendiente (${errMsg})`;
+      saveKey(LS_KEYS.ASESOR_LEDGER_META, State.asesorMeta);
+      if (!silent) {
+        playUploadErrorSound();
+        toast(`Guardado local OK · Nube pendiente: ${errMsg}`, 4500);
+      }
+    } finally {
+      if (timeoutId) clearTimeout(timeoutId);
+      isAsesorCloudSyncing = false;
+      if (State.tab === 'asesor') renderTabContent();
+    }
+  }
+  async function triggerAsesorBackupNow() {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      return toast('Sin internet para crear copia de respaldo en Drive');
+    }
+    toast('Creando copia congelada en Drive...');
+    try {
+      const res = await fetch(DRIVE_SYNC_URL, {
+        method: 'POST',
+        headers: {'Content-Type': 'text/plain;charset=utf-8'},
+        body: JSON.stringify({token: DRIVE_SYNC_TOKEN, action: 'backupAsesorNow'}),
+        cache: 'no-store',
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.ok) {
+        throw new Error(data?.error || 'Actualiza el Script de Apps Script');
+      }
+      State.asesorMeta.lastBackupAt = nowStamp();
+      saveKey(LS_KEYS.ASESOR_LEDGER_META, State.asesorMeta);
+      playUploadSuccessSound();
+      toast(`Respaldo creado: ${data.backupName}`, 4500);
+      if (State.tab === 'asesor') renderTabContent();
+    } catch (e: any) {
+      toast(`No se pudo crear respaldo: ${e?.message || 'revisa Script Nube'}`, 4500);
+    }
+  }
+  async function exportAsesorExcelNow() {
+    reconcileAsesorLedger(false);
+    const xlsxLib = await loadXlsxLib().catch(() => null);
+    if (!xlsxLib) return toast('No se pudo cargar el módulo Excel');
+    const {wb, filename} = buildAsesorExcelWorkbook(
+      xlsxLib,
+      buildAsesorExcelRows(),
+      State.asesorMonth || currentYM(),
+      getAsesorAdvisorName(),
+    );
+    await saveWorkbookXlsx(wb, filename, xlsxLib);
+  }
+  function openAsesorCloudScriptModal() {
+    const code = buildAsesorAppsScriptCode(DRIVE_SYNC_TOKEN, getAsesorAdvisorName());
+    (window as any)._tmpAsesorAppsScript = code;
+    openModal(`
+      <div class="sec-head">
+        <div>
+          <h3 class="sec-title">☁️ Google Sheets + Respaldo Diario 9:00 p.m.</h3>
+          <div style="font-size:11.5px;color:var(--muted)">Tablero vivo + copia congelada diaria en Drive</div>
+        </div>
+        <button class="btn btn-sec btn-sm" onclick="closeModal()">✕</button>
+      </div>
+      <div style="font-size:12px;color:var(--muted);line-height:1.5;margin-bottom:8px">
+        1. Abre tu proyecto de <b>Google Apps Script</b> (el mismo que ya usas para Drive).<br/>
+        2. Reemplaza la función <b>doPost</b> anterior por este código (conserva tu <b>doGet</b> intacto) y guarda.<br/>
+        3. Pulsa <b>Implementar → Administrar implementaciones → Editar → Nueva versión → Implementar</b>.<br/>
+        4. Para activar el respaldo automático diario a las <b>9:00 p.m.</b>, ejecuta una sola vez <b>instalarRespaldoDiario9PM</b> desde el editor.
+      </div>
+      <textarea class="inp mono" readonly rows="10" style="font-size:11px;line-height:1.35;margin-bottom:10px" onclick="this.select()">${esc(code)}</textarea>
+      <div class="grid-2" style="margin-bottom:8px">
+        <button type="button" class="btn btn-pri btn-sm" onclick="copyText(window._tmpAsesorAppsScript,'Código Apps Script copiado')">📋 Copiar Código</button>
+        <button type="button" class="btn btn-green btn-sm" onclick="closeModal();syncAsesorLedgerWithCloud(false)">↻ Probar Sincronización</button>
+      </div>
+      <button type="button" class="btn btn-sec btn-sm" style="width:100%" onclick="triggerAsesorBackupNow()">🛡️ Crear respaldo congelado ahora</button>
+      ${State.asesorMeta.sheetUrl ? `<div style="margin-top:8px;text-align:center"><a href="${esc(State.asesorMeta.sheetUrl)}" target="_blank" rel="noopener" style="font-size:12px;color:var(--primary);font-weight:700">Abrir Google Sheet en Drive ↗</a></div>` : ''}
+    `);
+  }
+  function stepAsesorMonth(delta: number) {
+    const [y, m] = String(State.asesorMonth || currentYM()).split('-').map(Number);
+    const dt = new Date(y || new Date().getFullYear(), (m || 1) - 1 + delta, 1);
+    State.asesorMonth = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}`;
+    renderTabContent();
+  }
+  function setAsesorMonthDirect(ym: string) {
+    if (!/^\d{4}-\d{2}$/.test(ym)) return;
+    State.asesorMonth = ym;
+    renderTabContent();
+  }
+  function setAsesorStatusFilter(st: string) {
+    State.asesorFilterStatus = State.asesorFilterStatus === st && st !== 'ALL' ? 'ALL' : st;
+    renderTabContent();
+  }
+  function openAsesorEditModal(docKey: string) {
+    const row: AsesorLedgerRow | undefined = (State.asesorLedger || []).find((r: AsesorLedgerRow) => r.docKey === docKey);
+    if (!row) return toast('Entrega no encontrada');
+    const pm = computeAsesorPayMetrics(row);
+    const gm = computeAsesorGuideMetrics(row);
+    const stMeta = ASESOR_STATUS_META[row.status];
+    openModal(`
+      <div class="sec-head">
+        <div>
+          <h3 class="sec-title">#${row.seq} · Entrega ${esc(row.docNumber)}</h3>
+          <div style="font-size:12px;color:var(--muted)">${esc(row.clientName)} ${row.clientCode ? `(${esc(row.clientCode)})` : ''}</div>
+        </div>
+        <button class="btn btn-sec btn-sm" onclick="closeModal()">✕</button>
+      </div>
+      <div class="subcard" style="font-size:12px;line-height:1.5;margin-bottom:10px">
+        <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap">
+          <span><b>Importe:</b> ${money(row.amount)}</span>
+          <span><b>Fecha Doc.:</b> ${formatDMY(row.docDate)}</span>
+        </div>
+        ${row.branch ? `<div><b>Sucursal:</b> ${esc(row.branch)}</div>` : ''}
+        ${row.reference ? `<div><b>Referencia:</b> <span class="mono">${esc(row.reference)}</span></div>` : ''}
+        <div class="divider"></div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+          <span class="badge ${stMeta.badgeCls}">${esc(stMeta.label)} (${row.statusOrigin})</span>
+          <span class="asesor-metric-pill ${pm.cls}">⏱ ${esc(pm.label)}</span>
+          <span class="asesor-metric-pill ${gm.cls}">🚚 ${esc(gm.label)}</span>
+        </div>
+        <div style="font-size:11px;color:var(--muted);margin-top:6px">
+          ${row.sentClientAt ? `Enviado cliente: ${esc(new Date(row.sentClientAt).toLocaleString('es-MX'))} · ` : ''}
+          ${row.paySentAt ? `Pago enviado: ${esc(new Date(row.paySentAt).toLocaleString('es-MX'))} · ` : ''}
+          ${row.finCutDate ? `Conf. Finanzas: ${esc(formatDMY(row.finCutDate))} · ` : ''}
+          ${row.factura ? `Factura: ${esc(row.factura)} · ` : ''}
+          ${row.guide ? `Guía: ${esc(row.carrier)} ${esc(row.guide)}` : ''}
+        </div>
+      </div>
+
+      <label class="field-lbl">Estatus operativo (cambio manual protegido)</label>
+      <select id="asesorEditStatus" class="sel" style="margin-bottom:8px">
+        <option value="AUTO" ${row.statusOrigin === 'AUTO' ? 'selected' : ''}>↻ Automático (${esc(stMeta.label)})</option>
+        <option value="PLAN_PISO" ${row.statusOrigin === 'MANUAL' && row.status === 'PLAN_PISO' ? 'selected' : ''}>🏦 Plan Piso / Línea de Crédito</option>
+        <option value="REVISAR" ${row.statusOrigin === 'MANUAL' && row.status === 'REVISAR' ? 'selected' : ''}>🔍 Revisar</option>
+        <option value="CANCELADO" ${row.statusOrigin === 'MANUAL' && row.status === 'CANCELADO' ? 'selected' : ''}>⛔ Cancelado</option>
+      </select>
+
+      <div class="grid-2" style="margin-bottom:8px">
+        <div>
+          <label class="field-lbl">Nº Factura (opcional)</label>
+          <input id="asesorEditFactura" class="inp" value="${esc(row.factura || '')}" placeholder="Ej. F-12345" />
+        </div>
+        <div>
+          <label class="field-lbl">Sucursal (opcional)</label>
+          <input id="asesorEditBranch" class="inp" value="${esc(row.branch || '')}" placeholder="Sucursal..." />
+        </div>
+      </div>
+
+      <label class="field-lbl">Observaciones</label>
+      <textarea id="asesorEditNotes" class="txa" style="min-height:70px;margin-bottom:10px" placeholder="Notas de seguimiento, autorización, incidencia...">${esc(row.notes || '')}</textarea>
+
+      <div class="grid-2">
+        <button type="button" class="btn btn-sec" onclick="closeModal()">Cancelar</button>
+        <button type="button" class="btn btn-pri" data-key="${esc(row.docKey)}" onclick="saveAsesorEditModal(this.dataset.key)">💾 Guardar cambios</button>
+      </div>
+    `);
+  }
+  function saveAsesorEditModal(docKey: string) {
+    const row: AsesorLedgerRow | undefined = (State.asesorLedger || []).find((r: AsesorLedgerRow) => r.docKey === docKey);
+    if (!row) return;
+    const selVal = (document.getElementById('asesorEditStatus') as HTMLSelectElement | null)?.value || 'AUTO';
+    const factura = (document.getElementById('asesorEditFactura') as HTMLInputElement | null)?.value.trim() || '';
+    const branch = (document.getElementById('asesorEditBranch') as HTMLInputElement | null)?.value.trim() || '';
+    const notes = (document.getElementById('asesorEditNotes') as HTMLTextAreaElement | null)?.value.trim() || '';
+    const nowIso = new Date().toISOString();
+
+    if (selVal === 'AUTO') {
+      row.statusOrigin = 'AUTO';
+      if (row.guide) row.status = 'PAQUETERIA_ENVIADA';
+      else if (row.paySentAt || row.finConfirmed) row.status = 'PAGADO';
+      else if (row.sentClientAt) row.status = 'ENVIADO';
+      else row.status = 'NUEVO';
+    } else {
+      row.statusOrigin = 'MANUAL';
+      row.status = normalizeAsesorStatus(selVal);
+    }
+    row.factura = factura;
+    row.branch = branch;
+    row.notes = notes;
+    row.updatedAt = nowIso;
+    row.editedIn = 'APP';
+    persistAsesorLedger(true);
+    closeModal();
+    renderTabContent();
+    toast(`Entrega ${row.docNumber} actualizada (${statusLabelFromKey(row.status)})`);
+    void syncAsesorLedgerWithCloud(true);
+  }
+  function renderAsesorListOnly() {
+    const wrap = document.getElementById('asesorListWrap');
+    if (!wrap) {
+      renderTabContent();
+      return;
+    }
+    wrap.innerHTML = buildAsesorListHtml();
+  }
+  function getAsesorMonthRows(ym: string): AsesorLedgerRow[] {
+    return (State.asesorLedger || []).filter((r: AsesorLedgerRow) => String(r.docDate || '').startsWith(ym));
+  }
+  function buildAsesorListHtml(): string {
+    const ym = State.asesorMonth || currentYM();
+    const q = norm(State.asesorSearch || '');
+    const f = State.asesorFilterStatus || 'ALL';
+    const monthRows = getAsesorMonthRows(ym).sort((a, b) => (a.seq || 0) - (b.seq || 0));
+    const filtered = monthRows.filter((r) => {
+      const pm = computeAsesorPayMetrics(r);
+      if (f === 'OVERDUE' && !pm.overdue) return false;
+      else if (f !== 'ALL' && f !== 'OVERDUE' && r.status !== f) return false;
+      if (q) {
+        const hay = norm(`${r.seq} ${r.docNumber} ${r.clientCode} ${r.clientName} ${r.branch} ${r.reference} ${r.factura} ${r.guide} ${r.notes}`);
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+    if (!filtered.length) {
+      return `<div class="empty-box" style="padding:20px">
+        <b>${monthRows.length ? 'Sin entregas con ese filtro' : `Sin entregas registradas en ${ASESOR_MONTH_NAMES[(Number(ym.split('-')[1]) || 1) - 1]} ${ym.split('-')[0]}`}</b>
+        <div style="font-size:12px;margin-top:4px">${monthRows.length ? 'Prueba otro filtro o limpia la búsqueda.' : 'Las entregas de Por Cobrar se irán agregando automáticamente en orden consecutivo.'}</div>
+      </div>`;
+    }
+    const visible = filtered.slice(0, 120);
+    return visible
+      .map((r) => {
+        const meta = ASESOR_STATUS_META[r.status];
+        const pm = computeAsesorPayMetrics(r);
+        const gm = computeAsesorGuideMetrics(r);
+        return `<div class="asesor-row-card ${pm.overdue ? 'overdue' : ''}" data-key="${esc(r.docKey)}" onclick="openAsesorEditModal(this.dataset.key)">
+          <div class="asesor-row-top">
+            <div style="min-width:0;flex:1">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:3px">
+                <span class="asesor-seq-pill">#${r.seq}</span>
+                <b class="mono" style="font-size:13.5px">${esc(r.docNumber)}</b>
+                <span class="badge ${meta.badgeCls}">${esc(meta.shortLabel)}</span>
+                ${r.statusOrigin === 'MANUAL' ? '<span class="badge b-neutral" style="font-size:10px">Manual</span>' : ''}
+                ${pm.overdue ? '<span class="badge b-err">⚠️ +48h</span>' : ''}
+              </div>
+              <div style="font-size:13px;font-weight:700;color:var(--text)">${esc(r.clientName)}${r.branch ? ` <span style="font-weight:500;color:var(--muted)">· ${esc(r.branch)}</span>` : ''}</div>
+              <div style="font-size:11.5px;color:var(--muted)">${formatDMY(r.docDate)}${r.reference ? ` · Ref: ${esc(r.reference)}` : ''}</div>
+            </div>
+            <div style="text-align:right;flex-shrink:0">
+              <div class="head-font" style="font-size:17px;font-weight:800;color:var(--text)">${money(r.amount)}</div>
+              <div style="font-size:10.5px;color:var(--primary);font-weight:700;margin-top:2px">Gestionar ›</div>
+            </div>
+          </div>
+          <div class="asesor-metrics-row">
+            <span class="asesor-metric-pill ${pm.cls}">⏱ ${esc(pm.label)}</span>
+            <span class="asesor-metric-pill ${gm.cls}">🚚 ${esc(gm.label)}</span>
+            ${r.factura ? `<span class="asesor-metric-pill">📄 Fac. ${esc(r.factura)}</span>` : ''}
+            ${r.guide ? `<span class="asesor-metric-pill">${esc(r.carrier || 'Guía')}: ${esc(r.guide)}</span>` : ''}
+            ${r.notes ? `<span class="asesor-metric-pill" style="max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">💬 ${esc(r.notes)}</span>` : ''}
+          </div>
+        </div>`;
+      })
+      .join('') + (filtered.length > visible.length ? `<div style="text-align:center;font-size:11.5px;color:var(--muted);padding:8px">Mostrando ${visible.length} de ${filtered.length}. Usa el buscador para filtrar más rápido.</div>` : '');
+  }
+  function renderAsesor(): string {
+    reconcileAsesorLedger(false);
+    const ym = State.asesorMonth || currentYM();
+    const [yStr, mStr] = ym.split('-');
+    const selYear = Number(yStr) || new Date().getFullYear();
+    const selMonth = Number(mStr) || new Date().getMonth() + 1;
+    const monthLabel = `${ASESOR_MONTH_NAMES[selMonth - 1] || selMonth} ${selYear}`;
+    const monthRows = getAsesorMonthRows(ym);
+
+    const totalCount = monthRows.length;
+    const totalAmt = monthRows.reduce((s, r) => s + (Number(r.amount) || 0), 0);
+    const netAmt = monthRows.filter((r) => r.status !== 'CANCELADO').reduce((s, r) => s + (Number(r.amount) || 0), 0);
+    const byStatus = new Map<AsesorStatus, {count: number; amt: number}>();
+    ASESOR_STATUS_ORDER.forEach((k) => byStatus.set(k, {count: 0, amt: 0}));
+    let overdueCount = 0;
+    let overdueAmt = 0;
+    monthRows.forEach((r) => {
+      const cur = byStatus.get(r.status) || {count: 0, amt: 0};
+      cur.count++;
+      cur.amt += Number(r.amount) || 0;
+      byStatus.set(r.status, cur);
+      if (computeAsesorPayMetrics(r).overdue) {
+        overdueCount++;
+        overdueAmt += Number(r.amount) || 0;
+      }
+    });
+
+    const pag = byStatus.get('PAGADO') || {count: 0, amt: 0};
+    const paq = byStatus.get('PAQUETERIA_ENVIADA') || {count: 0, amt: 0};
+    const pp = byStatus.get('PLAN_PISO') || {count: 0, amt: 0};
+    const canc = byStatus.get('CANCELADO') || {count: 0, amt: 0};
+    const curFilter = State.asesorFilterStatus || 'ALL';
+
+    const monthlyTotals = ASESOR_MONTH_NAMES.map((mn, idx) => {
+      const key = `${selYear}-${String(idx + 1).padStart(2, '0')}`;
+      const rowsM = (State.asesorLedger || []).filter(
+        (r: AsesorLedgerRow) => String(r.docDate || '').startsWith(key) && r.status !== 'CANCELADO',
+      );
+      const amt = rowsM.reduce((s: number, r: AsesorLedgerRow) => s + (Number(r.amount) || 0), 0);
+      return {key, label: mn.slice(0, 3), count: rowsM.length, amt};
+    });
+    const maxMonthAmt = Math.max(1, ...monthlyTotals.map((x) => x.amt));
+    const yearNetAmt = monthlyTotals.reduce((s, x) => s + x.amt, 0);
+
+    const cloudBadge = State.asesorMeta.pendingSync
+      ? `<span class="badge b-warn">☁️ Pendiente sync</span>`
+      : State.asesorMeta.lastCloudSyncAt
+        ? `<span class="badge b-ok">☁️ ${esc(State.asesorMeta.lastCloudSyncAt)}</span>`
+        : `<span class="badge b-neutral">Solo local</span>`;
+
+    return `
+      <div class="seg-tabs">
+        <button type="button" class="seg-tab active">Control de Entregas</button>
+        <button type="button" class="seg-tab" onclick="toast('Próximamente: pestañas de seguimiento a pendientes')">+ Pendientes</button>
+      </div>
+
+      <div class="asesor-hero">
+        <div style="min-width:0">
+          <div class="asesor-hero-title">Centro de Control · ${esc(getAsesorAdvisorName())}</div>
+          <div class="asesor-hero-sub">Base acumulativa sin borrado · ${State.asesorLedger.length} entregas históricas · Neto mes: ${money(netAmt)}</div>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <div class="asesor-month-step">
+            <button type="button" class="asesor-month-btn" onclick="stepAsesorMonth(-1)" title="Mes anterior">‹</button>
+            <div class="asesor-month-lbl">${esc(monthLabel)}</div>
+            <button type="button" class="asesor-month-btn" onclick="stepAsesorMonth(1)" title="Mes siguiente">›</button>
+          </div>
+          ${cloudBadge}
+        </div>
+      </div>
+
+      <div class="asesor-actions-bar" style="margin-bottom:12px">
+        <button type="button" class="btn btn-pri btn-sm" onclick="syncAsesorLedgerWithCloud(false)" ${isAsesorCloudSyncing ? 'disabled' : ''}>
+          ${isAsesorCloudSyncing ? '⏳ Sincronizando...' : '↻ Sincronizar Nube'}
+        </button>
+        <button type="button" class="btn btn-green btn-sm" onclick="exportAsesorExcelNow()">⬇️ Exportar Excel</button>
+        <button type="button" class="btn btn-sec btn-sm" onclick="openAsesorCloudScriptModal()">⚙️ Script Nube (9 p.m.)</button>
+        ${State.asesorMeta.sheetUrl ? `<a class="btn btn-sec btn-sm" href="${esc(State.asesorMeta.sheetUrl)}" target="_blank" rel="noopener">📊 Google Sheet ↗</a>` : ''}
+      </div>
+
+      <div class="asesor-kpi-grid">
+        <div class="asesor-kpi" style="border-top-color:#0B5ED7" onclick="setAsesorStatusFilter('ALL')">
+          <div class="asesor-kpi-lbl">Total del Mes</div>
+          <div class="asesor-kpi-val">${totalCount}</div>
+          <div class="asesor-kpi-amt">${money(totalAmt)}</div>
+        </div>
+        <div class="asesor-kpi" style="border-top-color:#16A34A" onclick="setAsesorStatusFilter('PAGADO')">
+          <div class="asesor-kpi-lbl">Pagadas</div>
+          <div class="asesor-kpi-val">${pag.count}</div>
+          <div class="asesor-kpi-amt">${money(pag.amt)}</div>
+        </div>
+        <div class="asesor-kpi" style="border-top-color:#7C3AED" onclick="setAsesorStatusFilter('PAQUETERIA_ENVIADA')">
+          <div class="asesor-kpi-lbl">Paq. Enviada</div>
+          <div class="asesor-kpi-val">${paq.count}</div>
+          <div class="asesor-kpi-amt">${money(paq.amt)}</div>
+        </div>
+        <div class="asesor-kpi" style="border-top-color:#0891B2" onclick="setAsesorStatusFilter('PLAN_PISO')">
+          <div class="asesor-kpi-lbl">Plan Piso / Créd.</div>
+          <div class="asesor-kpi-val">${pp.count}</div>
+          <div class="asesor-kpi-amt">${money(pp.amt)}</div>
+        </div>
+        <div class="asesor-kpi" style="border-top-color:#DC2626" onclick="setAsesorStatusFilter('OVERDUE')">
+          <div class="asesor-kpi-lbl">Vencidas &gt;48h</div>
+          <div class="asesor-kpi-val" style="color:${overdueCount ? 'var(--red-text)' : 'var(--text)'}">${overdueCount}</div>
+          <div class="asesor-kpi-amt">${money(overdueAmt)}</div>
+        </div>
+        <div class="asesor-kpi" style="border-top-color:#64748B" onclick="setAsesorStatusFilter('CANCELADO')">
+          <div class="asesor-kpi-lbl">Canceladas</div>
+          <div class="asesor-kpi-val">${canc.count}</div>
+          <div class="asesor-kpi-amt">${money(canc.amt)}</div>
+        </div>
+      </div>
+
+      <div class="split-50" style="margin-bottom:12px">
+        <div class="card" style="border-left-color:#0F766E;margin-bottom:0">
+          <div class="sec-head" style="margin-bottom:8px">
+            <h3 class="sec-title">Distribución por Estatus</h3>
+            <span class="badge b-neutral">Toca para filtrar</span>
+          </div>
+          ${ASESOR_STATUS_ORDER.map((k) => {
+            const meta = ASESOR_STATUS_META[k];
+            const st = byStatus.get(k) || {count: 0, amt: 0};
+            const pct = totalAmt > 0 ? Math.min(100, (st.amt / totalAmt) * 100) : 0;
+            return `<div class="asesor-bar-row ${curFilter === k ? 'active' : ''}" onclick="setAsesorStatusFilter('${k}')">
+              <div class="asesor-bar-name">${esc(meta.shortLabel)}</div>
+              <div class="asesor-bar-track"><div class="asesor-bar-fill" style="width:${pct.toFixed(1)}%;background:${meta.barColor}"></div></div>
+              <div class="asesor-bar-stat">${st.count} · ${pct.toFixed(0)}%</div>
+            </div>`;
+          }).join('')}
+        </div>
+
+        <div class="card cyan" style="margin-bottom:0">
+          <div class="sec-head" style="margin-bottom:4px">
+            <h3 class="sec-title">Evolución Mensual ${selYear}</h3>
+            <span class="badge b-info">${money(yearNetAmt)}</span>
+          </div>
+          <div style="font-size:11px;color:var(--muted)">Venta neta (sin canceladas) · Toca un mes para abrirlo</div>
+          <div class="asesor-month-chart">
+            ${monthlyTotals
+              .map((m) => {
+                const h = m.amt > 0 ? Math.max(8, (m.amt / maxMonthAmt) * 100) : 3;
+                return `<button type="button" class="asesor-mcol ${m.key === ym ? 'active' : ''}" onclick="setAsesorMonthDirect('${m.key}')" title="${esc(m.label)} ${selYear}: ${money(m.amt)} (${m.count} ent.)">
+                  <div class="asesor-mcol-track"><div class="asesor-mcol-bar" style="height:${h.toFixed(1)}%"></div></div>
+                  <span class="asesor-mcol-lbl">${esc(m.label)}</span>
+                </button>`;
+              })
+              .join('')}
+          </div>
+        </div>
+      </div>
+
+      <div class="card" style="border-left-color:#0B5ED7">
+        <div class="sec-head" style="margin-bottom:8px">
+          <h3 class="sec-title">Bitácora Consecutiva de Entregas (${totalCount})</h3>
+          ${curFilter !== 'ALL' ? `<button type="button" class="btn btn-sec btn-sm" onclick="setAsesorStatusFilter('ALL')">Ver todas</button>` : ''}
+        </div>
+        <div class="row-gap" style="margin-bottom:8px">
+          <input class="inp" type="search" placeholder="Buscar por Nº doc., cliente, sucursal, factura o guía..." value="${esc(State.asesorSearch || '')}" oninput="State.asesorSearch=this.value;renderAsesorListOnly()" />
+        </div>
+        <div class="chip-scroll" style="margin-bottom:10px">
+          <button type="button" class="chip ${curFilter === 'ALL' ? 'active' : ''}" onclick="setAsesorStatusFilter('ALL')">Todas</button>
+          <button type="button" class="chip ${curFilter === 'OVERDUE' ? 'active' : ''}" onclick="setAsesorStatusFilter('OVERDUE')">⚠️ +48h (${overdueCount})</button>
+          ${ASESOR_STATUS_ORDER.map((k) => {
+            const st = byStatus.get(k) || {count: 0, amt: 0};
+            return `<button type="button" class="chip ${curFilter === k ? 'active' : ''}" onclick="setAsesorStatusFilter('${k}')">${esc(ASESOR_STATUS_META[k].shortLabel)} (${st.count})</button>`;
+          }).join('')}
+        </div>
+        <div id="asesorListWrap">${buildAsesorListHtml()}</div>
+      </div>
+    `;
   }
 
   /* ============================================================================
@@ -3971,6 +4932,7 @@ async function copyTxt(){
   function shareCobSelected() {
     const selDocs = getSelectedCobDocs(State.receivables);
     if (!selDocs.length) return toast('Selecciona al menos un documento de entrega');
+    markAsesorDeliveriesSharedToClient(selDocs);
     const summary = buildCobGroupedSummary(selDocs);
     const title = summary.groups.length === 1 ? `Cobranza · ${summary.groups[0].code}` : `Cobranza · ${summary.totalDocs} entregas`;
     shareViaSystemMenu(summary.waText, title, summary.doc);
@@ -4508,8 +5470,10 @@ async function copyTxt(){
     State.mailLogMeta.lastPayMethod = validMethod;
     State.mailLog.unshift(entry);
     persistMailLog(true);
+    reconcileAsesorLedger(true);
     refreshMailLogAreaOnly();
     void backupMailLogToDrive(true);
+    void syncAsesorLedgerWithCloud(true);
     return entry;
   }
   const FINANCE_SLA_HOURS = 24;
@@ -5133,64 +6097,7 @@ async function copyTxt(){
     }
   }
   function openMailLogDriveScriptModal() {
-    const code = `function doPost(e) {
-  try {
-    var body = JSON.parse(e.postData.contents || '{}');
-    if (body.token !== '${DRIVE_SYNC_TOKEN}') {
-      return ContentService.createTextOutput(JSON.stringify({ ok: false, error: 'Token invalido' }))
-        .setMimeType(ContentService.MimeType.JSON);
-    }
-    if (body.action === 'uploadMailLog') {
-      var folderName = 'MD_SUITE_RESPALDOS';
-      var folders = DriveApp.getFoldersByName(folderName);
-      var folder = folders.hasNext() ? folders.next() : DriveApp.createFolder(folderName);
-      var fname = body.filename || 'Concentrado_Envios_Correo_MD.xlsx';
-      var mime = body.mimeType || 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
-      var bytes = Utilities.base64Decode(body.base64 || '');
-      var blob = Utilities.newBlob(bytes, mime, fname);
-      var files = folder.getFilesByName(fname);
-      var file;
-      if (files.hasNext()) {
-        file = files.next();
-        var tmp = folder.createFile(blob);
-        file.setTrashed(true);
-        file = tmp;
-      } else {
-        file = folder.createFile(blob);
-      }
-      return ContentService.createTextOutput(JSON.stringify({
-        ok: true,
-        fileId: file.getId(),
-        url: file.getUrl(),
-        updatedAt: new Date().toISOString()
-      })).setMimeType(ContentService.MimeType.JSON);
-    }
-    return ContentService.createTextOutput(JSON.stringify({ ok: false, error: 'Accion no soportada' }))
-      .setMimeType(ContentService.MimeType.JSON);
-  } catch (err) {
-    return ContentService.createTextOutput(JSON.stringify({ ok: false, error: String(err) }))
-      .setMimeType(ContentService.MimeType.JSON);
-  }
-}`;
-    (window as any)._tmpAppsScriptDoPost = code;
-    openModal(`
-      <div class="sec-head">
-        <div>
-          <h3 class="sec-title">☁️ Activar Respaldo en Google Drive</h3>
-          <div style="font-size:11.5px;color:var(--muted)">Archivo histórico único: Concentrado_Envios_Correo_MD.xlsx</div>
-        </div>
-        <button class="btn btn-sec btn-sm" onclick="closeModal()">✕</button>
-      </div>
-      <div style="font-size:12.5px;color:var(--muted);line-height:1.45;margin-bottom:8px">
-        1. Abre tu proyecto actual de <b>Google Apps Script</b> (el mismo de Drive Sync).<br/>
-        2. Pega esta función <b>doPost</b> al final del código y guarda.<br/>
-        3. Pulsa <b>Implementar → Administrar implementaciones → Editar → Nueva versión → Implementar</b>.
-      </div>
-      <textarea class="inp mono" readonly rows="10" style="font-size:11px;line-height:1.35;margin-bottom:10px" onclick="this.select()">${esc(code)}</textarea>
-      <div class="grid-2">
-        <button type="button" class="btn btn-pri btn-sm" onclick="copyText(window._tmpAppsScriptDoPost,'Código Apps Script copiado')">📋 Copiar Código</button>
-        <button type="button" class="btn btn-green btn-sm" onclick="closeModal();backupMailLogToDrive(false)">☁️ Probar Respaldo</button>
-      </div>`);
+    openAsesorCloudScriptModal();
   }
   function openEditMailLogModal(entryId: string) {
     const entry = (State.mailLog || []).find((e: any) => e.id === entryId);
@@ -7766,7 +8673,7 @@ async function copyTxt(){
       } else if (target === 'cob') {
         const sName = wb.SheetNames.find((n: string) => norm(n).includes('partidas')) || wb.SheetNames.find((n: string) => norm(n).includes('documentos')) || wb.SheetNames[0];
         const objs = xlsxLib.utils.sheet_to_json(wb.Sheets[sName], {defval: ''});
-        const extraCols = parseExtraList(State.meta.extraCob);
+        const extraCols = DEFAULT_EXTRA_COLS;
         const rows: any[] = [];
         for (const r of objs) {
           const doc = String(r['Nº documento'] || r['N° documento'] || r['No documento'] || r['Documento'] || '').trim();
@@ -7796,10 +8703,11 @@ async function copyTxt(){
         State.meta.cobHub = `Cargado · ${file.name} (${rows.length} docs)`;
         saveKey(LS_KEYS.RECEIVABLES, rows);
         saveKey(LS_KEYS.META, State.meta);
+        reconcileAsesorLedger(true);
         if (!opts?.quiet) toast(`Cobranza actualizada: ${rows.length} documentos`);
       } else if (target === 'env') {
         const rows: any[] = [];
-        const extraCols = parseExtraList(State.meta.extraEnv);
+        const extraCols = DEFAULT_EXTRA_COLS;
         const pickField = (obj: any, candidates: string[]) => {
           for (const k of candidates) {
             if (obj[k] !== undefined && String(obj[k]).trim() !== '') return String(obj[k]).trim();
@@ -7917,6 +8825,7 @@ async function copyTxt(){
         State.meta.envHub = `Cargado · ${file.name} (${rows.length} guías)`;
         saveKey(LS_KEYS.SHIPMENTS, rows);
         saveKey(LS_KEYS.META, State.meta);
+        reconcileAsesorLedger(true);
         if (!opts?.quiet) toast(`Cargadas ${rows.length} guías de tus clientes`);
       } else if (target === 'ven') {
         const depName = wb.SheetNames.find((n: string) => norm(n).includes('dep')) || wb.SheetNames[0];
@@ -8132,6 +9041,7 @@ async function copyTxt(){
         State.meta.finHub = `Cargado · ${file.name} (${rows.length} mov.${matchedEntries ? ` · ${matchedEntries} confirm.` : ''}${overdueCount ? ` · ⚠️ ${overdueCount} +24h` : ''})`;
         saveKey(LS_KEYS.FINANZAS, rows);
         saveKey(LS_KEYS.META, State.meta);
+        reconcileAsesorLedger(true);
         if (!opts?.quiet) {
           toast(`Corte de Finanzas: ${rows.length} reg. · ${matchedEntries} confirm.${overdueCount ? ` · ⚠️ ${overdueCount} con +24h sin confirmar` : ''}`);
         }
@@ -8288,6 +9198,7 @@ async function copyTxt(){
 
       isDriveSyncing = false;
       if (isAuto9am && failedCount === 0) {
+        if (updatedCount > 0) void syncAsesorLedgerWithCloud(true);
         if (isSessionValid()) {
           updateTopBar();
           renderTabContent();
@@ -8304,6 +9215,7 @@ async function copyTxt(){
           }
         }
       } else if (updatedCount > 0) {
+        void syncAsesorLedgerWithCloud(true);
         if (!silent) playUploadSuccessSound();
         if (isSessionValid()) {
           updateTopBar();
@@ -8857,6 +9769,16 @@ async function copyTxt(){
     handleExcelUpload,
     syncFromDrive,
     syncClientsFromDriveAvance,
+    syncAsesorLedgerWithCloud,
+    triggerAsesorBackupNow,
+    exportAsesorExcelNow,
+    openAsesorCloudScriptModal,
+    stepAsesorMonth,
+    setAsesorMonthDirect,
+    setAsesorStatusFilter,
+    openAsesorEditModal,
+    saveAsesorEditModal,
+    renderAsesorListOnly,
     openAppInfoModal,
     clearAppAssetCache,
     unlockAdminKeyGen,
