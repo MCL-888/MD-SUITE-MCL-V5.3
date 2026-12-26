@@ -38,8 +38,24 @@
       rel="stylesheet"
     />
   </head>
-  <body>
+    <body>
     <div id="root"></div>
+
+    <!-- Detector temporal de errores en pantalla para tablet -->
+    <div id="debug-error" style="display:none; position:fixed; top:0; left:0; width:100%; background:#991b1b; color:white; padding:16px; z-index:999999; font-family:monospace; font-size:13px; white-space:pre-wrap; overflow-y:auto; max-height:80vh;"></div>
+    <script>
+      window.addEventListener('error', function(e) {
+        var box = document.getElementById('debug-error');
+        box.style.display = 'block';
+        box.textContent += 'ERROR: ' + e.message + '\nArchivo: ' + e.filename + ':' + e.lineno + '\n\n';
+      });
+      window.addEventListener('unhandledrejection', function(e) {
+        var box = document.getElementById('debug-error');
+        box.style.display = 'block';
+        box.textContent += 'PROMESA RECHAZADA: ' + (e.reason && e.reason.stack ? e.reason.stack : e.reason) + '\n\n';
+      });
+    </script>
+
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>
