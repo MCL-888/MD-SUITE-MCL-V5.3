@@ -7,7 +7,7 @@ import {VitePWA} from 'vite-plugin-pwa';
 
 export default defineConfig(() => {
   return {
-    base: './',
+    base: '/MD-SUITE-MCL-V5.3/',
     plugins: [
       react(),
       tailwindcss(),
