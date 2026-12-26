@@ -70,7 +70,6 @@ export function initMdSuite() {
     FINANZAS: 'md5_finanzas_corte',
     META: 'md5_metadata',
     DRIVE_MODS: 'md5_drive_mod_dates',
-    XMAS_PREF: 'md5_christmas_enabled',
     WORKSPACE: 'md5_workspace_snapshot',
     MAIL_LOG: 'md5_mail_dispatch_log',
     MAIL_LOG_META: 'md5_mail_dispatch_meta',
@@ -434,13 +433,13 @@ export function initMdSuite() {
     if (/^\d+$/.test(c)) return 'C' + c.padStart(6, '0');
     return c;
   }
-  const toast: ((msg: string) => void) & {_t?: any} = (msg: string) => {
+  const toast: ((msg: string, durationMs?: number) => void) & {_t?: any} = (msg: string, durationMs = 2800) => {
     const el = document.getElementById('toastEl');
     if (!el) return;
     el.textContent = msg;
     el.classList.remove('hidden');
     clearTimeout(toast._t);
-    toast._t = setTimeout(() => el.classList.add('hidden'), 2800);
+    toast._t = setTimeout(() => el.classList.add('hidden'), durationMs);
   };
 
   // ---------- Seguridad y Autenticación (Exacto a AuthSecurityManager) ----------
@@ -959,9 +958,17 @@ export function initMdSuite() {
       detCob: [],
       detEnv: [],
       detVen: [],
+      autoSync9amDate: '',
+      autoSync9amStamp: '',
+      autoSync9amCount: 0,
+      autoSync9amPendingNotice: false,
     };
     if (State.meta.finHub == null) State.meta.finHub = 'Sin carga (Drive o manual)';
     if (State.meta.finMeta == null) State.meta.finMeta = 'Sin corte de finanzas cargado';
+    if (State.meta.autoSync9amDate == null) State.meta.autoSync9amDate = '';
+    if (State.meta.autoSync9amStamp == null) State.meta.autoSync9amStamp = '';
+    if (State.meta.autoSync9amCount == null) State.meta.autoSync9amCount = 0;
+    if (State.meta.autoSync9amPendingNotice == null) State.meta.autoSync9amPendingNotice = false;
     if (hasStaleDefault63) {
       State.meta.cliUpdated = `Precargada (${State.clients.length} clientes de ejemplo)`;
       saveKey(LS_KEYS.CLIENTS, State.clients);
@@ -1077,33 +1084,6 @@ export function initMdSuite() {
     if (State.themeMode === 'LIGHT') return false;
     return !!(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
   }
-  function isChristmasSeason(now = new Date()) {
-    return now.getMonth() === 11 && now.getDate() >= 1 && now.getDate() <= 31;
-  }
-  function getChristmasPref() {
-    try {
-      return localStorage.getItem(LS_KEYS.XMAS_PREF) !== 'false';
-    } catch {
-      return true;
-    }
-  }
-  function applyChristmasMode() {
-    const active = isChristmasSeason() && getChristmasPref();
-    document.documentElement.classList.toggle('md-xmas', active);
-    return active;
-  }
-  function toggleChristmasPref() {
-    const next = !getChristmasPref();
-    try {
-      localStorage.setItem(LS_KEYS.XMAS_PREF, next ? 'true' : 'false');
-    } catch {
-      // Ignore storage quota issues
-    }
-    const active = applyChristmasMode();
-    playButtonClickSound(true);
-    openAppInfoModal();
-    toast(active ? 'Modo navideño activado' : 'Modo navideño desactivado');
-  }
   function applyTheme() {
     const dark = isCurrentlyDark();
     document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
@@ -1111,7 +1091,6 @@ export function initMdSuite() {
     const btn = document.getElementById('themeToggleBtn');
     if (btn) btn.textContent = dark ? '☀️' : '🌙';
     updateSoundIcon();
-    applyChristmasMode();
   }
   function setThemeMode(mode: string) {
     State.themeMode = mode;
@@ -1406,6 +1385,8 @@ export function initMdSuite() {
       startDemoWatcher();
       syncAndroidWidget();
       void applyPendingWidgetNavigation();
+      showPendingMorningSyncNotice();
+      void maybeRunScheduledMorningSync();
     }
   }
   function switchLoginView(showActivate: boolean) {
@@ -1925,7 +1906,7 @@ export function initMdSuite() {
       <div>
         <div class="card cyan">
           <div class="sec-head"><h3 class="sec-title">Catálogo Público (Sin Precios / Stock)</h3><span class="badge b-info">Link Clientes</span></div>
-          <p style="font-size:12px;color:var(--muted);margin:0 0 8px 0">Exporta un HTML offline con diseño navideño para que tus clientes armen su pedido y compartan en Imagen HD, PDF, Excel o WhatsApp.</p>
+          <p style="font-size:12px;color:var(--muted);margin:0 0 8px 0">Exporta un HTML offline para que tus clientes armen su pedido y compartan en Imagen HD, PDF, Excel o WhatsApp.</p>
           <button class="btn btn-pri btn-sm" style="width:100%;margin-bottom:10px" onclick="downloadStandalonePublicHtml()">⬇️ Descargar HTML Público Offline</button>
           <input class="inp" type="search" placeholder="Buscar código o descripción..." value="${esc(State.pubQ)}" oninput="State.pubQ=this.value;updateExPubResultsOnly()" />
         </div>
@@ -2695,23 +2676,10 @@ export function initMdSuite() {
       return [String(it.code || ''), String(it.description || ''), tier];
     });
     const actText = State.meta.exActStamp ? `ACT: ${State.meta.exActStamp}` : 'ACT: No Actualizado';
-    const xmasEnabledNow = isChristmasSeason() && getChristmasPref();
     const darkNow = isCurrentlyDark();
-    const wirePath =
-      'M0,2 ' +
-      Array.from({length: 9}, (_, i) => `Q${i * 160 + 80},16 ${(i + 1) * 160},2`).join(' ');
-    const bulbsSvg = Array.from({length: 36}, (_, idx) => {
-      const x = 20 + idx * 40;
-      const phase = idx % 4;
-      const y = phase === 0 ? 5 : phase === 1 || phase === 3 ? 11 : 13.5;
-      const palette = ['gold', 'red', 'green', 'cyan'];
-      const color = palette[idx % 4];
-      const anim = `xmas-twinkle-${(idx % 4) + 1}`;
-      return `<g class="xmas-bulb xmas-bulb-${color} ${anim}"><rect x="${x - 1.5}" y="${y - 3.6}" width="3" height="3.2" rx="0.8" class="xmas-socket"/><circle cx="${x}" cy="${y + 1.8}" r="5.5" class="xmas-halo"/><ellipse cx="${x}" cy="${y + 1.6}" rx="2.7" ry="3.4" class="xmas-glass"/></g>`;
-    }).join('');
 
     const html = `<!doctype html>
-<html lang="es" data-theme="${darkNow ? 'dark' : 'light'}" class="${xmasEnabledNow ? 'md-xmas' : ''}">
+<html lang="es" data-theme="${darkNow ? 'dark' : 'light'}">
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover"/>
@@ -2784,52 +2752,23 @@ button,input,textarea{font-family:inherit;color:inherit}
 .modal-backdrop{position:fixed;inset:0;background:rgba(2,8,20,.65);backdrop-filter:blur(3px);display:flex;align-items:center;justify-content:center;padding:14px;z-index:90}
 .modal-card{width:100%;max-width:540px;max-height:88dvh;overflow-y:auto;background:var(--surface);border:1px solid var(--border);border-radius:18px;padding:18px;box-shadow:0 20px 50px rgba(0,0,0,.35)}
 .toast{position:fixed;left:50%;bottom:20px;transform:translateX(-50%);background:var(--navy);color:#fff;padding:10px 16px;border-radius:999px;font-size:13px;font-weight:700;border:1px solid rgba(56,189,248,.4);box-shadow:0 10px 25px rgba(0,0,0,.3);z-index:120;max-width:90vw;text-align:center}
-/* Modo Navideño No Invasivo */
-.xmas-hat,.xmas-sparkles,.xmas-garland{display:none;pointer-events:none}
-html.md-xmas .xmas-hat{display:block;position:absolute;top:-11px;left:-9px;width:32px;height:26px;transform-origin:35% 82%;transform:rotate(-15deg);filter:drop-shadow(0 2px 3px rgba(0,0,0,.38));z-index:2;animation:xmasHatSway 3.6s ease-in-out infinite}
-.xmas-hat-pom{transform-box:view-box;transform-origin:36px 13px;animation:xmasPomBob 3.6s ease-in-out infinite}
-.xmas-hat-spark{transform-box:fill-box;transform-origin:center;animation:xmasStarGlint 2.6s ease-in-out infinite}
-html.md-xmas .xmas-sparkles{
-  display:block;position:absolute;inset:0;overflow:hidden;opacity:.45;
-  background-image:radial-gradient(circle,rgba(255,255,255,.85) 1px,transparent 1.4px),radial-gradient(circle,rgba(186,230,253,.75) 1px,transparent 1.4px),radial-gradient(circle,rgba(253,224,71,.65) 1px,transparent 1.5px);
-  background-size:74px 44px,110px 58px,140px 64px;background-position:12px 8px,44px 24px,80px 14px;
-}
-html.md-xmas .xmas-garland{display:block;position:absolute;top:0;left:0;right:0;height:23px;overflow:hidden;z-index:25}
-.xmas-garland-svg{display:block;width:100%;height:23px}
-.xmas-wire{stroke:rgba(30,41,59,.55)}html[data-theme="dark"] .xmas-wire{stroke:rgba(148,163,184,.55)}
-.xmas-socket{fill:#334155}html[data-theme="dark"] .xmas-socket{fill:#64748B}
-.xmas-bulb{transform-box:fill-box;transform-origin:center}
-.xmas-bulb-gold .xmas-glass{fill:#FBBF24}.xmas-bulb-gold .xmas-halo{fill:rgba(251,191,36,.34)}
-.xmas-bulb-red .xmas-glass{fill:#EF4444}.xmas-bulb-red .xmas-halo{fill:rgba(239,68,68,.30)}
-.xmas-bulb-green .xmas-glass{fill:#22C55E}.xmas-bulb-green .xmas-halo{fill:rgba(34,197,94,.30)}
-.xmas-bulb-cyan .xmas-glass{fill:#38BDF8}.xmas-bulb-cyan .xmas-halo{fill:rgba(56,189,248,.34)}
-@keyframes xmasTwinkle{0%,100%{opacity:.28}35%,65%{opacity:1}}
-@keyframes xmasHatSway{0%,100%{transform:rotate(-16deg) translateY(0)}50%{transform:rotate(-10deg) translateY(-1px)}}
-@keyframes xmasPomBob{0%,100%{transform:rotate(-3deg)}45%{transform:rotate(6deg)}}
-@keyframes xmasStarGlint{0%,100%{opacity:.25;transform:scale(.75)}50%{opacity:1;transform:scale(1.15)}}
-.xmas-twinkle-1{animation:xmasTwinkle 2.4s ease-in-out infinite 0s}.xmas-twinkle-2{animation:xmasTwinkle 2.8s ease-in-out infinite .7s}
-.xmas-twinkle-3{animation:xmasTwinkle 2.6s ease-in-out infinite 1.4s}.xmas-twinkle-4{animation:xmasTwinkle 3.1s ease-in-out infinite 2.0s}
-@media(prefers-reduced-motion:reduce){.xmas-twinkle-1,.xmas-twinkle-2,.xmas-twinkle-3,.xmas-twinkle-4{animation:none;opacity:.88}html.md-xmas .xmas-hat,.xmas-hat-pom,.xmas-hat-spark{animation:none}}
 </style>
 </head>
 <body>
 <div class="app-shell">
   <header class="topbar">
-    <div class="xmas-sparkles" aria-hidden="true"></div>
     <div class="brand-row">
-      <div class="md-badge">MD<svg class="xmas-hat" viewBox="0 0 64 52" aria-hidden="true"><defs><linearGradient id="xhatRed_pub" x1="18%" y1="10%" x2="82%" y2="95%"><stop offset="0%" stop-color="#F87171"/><stop offset="42%" stop-color="#DC2626"/><stop offset="100%" stop-color="#881337"/></linearGradient><linearGradient id="xhatFold_pub" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#B91C1C"/><stop offset="100%" stop-color="#7F1D1D"/></linearGradient><linearGradient id="xhatFur_pub" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0%" stop-color="#FFFFFF"/><stop offset="68%" stop-color="#F1F5F9"/><stop offset="100%" stop-color="#CBD5E1"/></linearGradient><radialGradient id="xhatPom_pub" cx="35%" cy="32%" r="68%"><stop offset="0%" stop-color="#FFFFFF"/><stop offset="65%" stop-color="#F1F5F9"/><stop offset="100%" stop-color="#CBD5E1"/></radialGradient></defs><ellipse cx="25" cy="43.5" rx="18" ry="3.2" fill="rgba(2,6,23,0.34)"/><path d="M10 34 C12 18, 22 7, 36 8 C41 8.4, 44 12, 41 19 C39 24, 39 29, 40 34 Z" fill="url(#xhatRed_pub)"/><path d="M14.5 31 C16.5 19, 24 11, 34.5 11.2 C27 13.5, 20.5 21, 18.5 31 Z" fill="rgba(255,255,255,0.22)"/><g class="xmas-hat-pom"><path d="M34 10 C42 9, 50 13, 53 22 C49 23.5, 45 22, 41 18 C39 15.5, 36 12.5, 34 10 Z" fill="url(#xhatFold_pub)"/><path d="M35.5 11.5 C42 11.2, 47.5 14.5, 50.5 20.5" fill="none" stroke="rgba(255,255,255,0.2)" stroke-width="1.4" stroke-linecap="round"/><circle cx="53.5" cy="23.5" r="5.6" fill="url(#xhatPom_pub)" stroke="rgba(148,163,184,0.35)" stroke-width="0.7"/><circle cx="51.7" cy="21.6" r="1.7" fill="#FFFFFF" opacity="0.85"/><path class="xmas-hat-spark" d="M57.5 11 L58.3 13.2 L60.5 14 L58.3 14.8 L57.5 17 L56.7 14.8 L54.5 14 L56.7 13.2 Z" fill="#FDE047"/></g><path d="M6.5 37.5 C5 33.5, 8.5 30.5, 13.5 31.5 C16.5 29.2, 22 29.2, 25.5 31 C29.5 29.2, 35 29.5, 38 31.5 C42.5 31, 45.2 34.5, 43.5 38.2 C42.5 41.2, 38.5 42.6, 33.5 42.2 C29 43.2, 22.5 43.2, 17.5 42.2 C11.5 42.8, 7.5 41, 6.5 37.5 Z" fill="url(#xhatFur_pub)" stroke="rgba(148,163,184,0.38)" stroke-width="0.8"/><path d="M10.5 34.2 C16 32.5, 32 32.5, 39.5 34.2" fill="none" stroke="#FFFFFF" stroke-width="1.4" stroke-linecap="round" opacity="0.85"/></svg></div>
+      <div class="md-badge">MD</div>
       <div style="min-width:0">
         <div class="brand-title">REFACCIONES MD · Catálogo de Clientes</div>
         <div class="brand-sub">${esc(actText)} · Consulta y Armado de Pedido</div>
       </div>
     </div>
     <div class="topbar-actions">
-      <button type="button" id="xmasBtn" class="icon-btn" onclick="toggleXmas()" title="Luces navideñas">🎄</button>
       <button type="button" id="themeBtn" class="icon-btn" onclick="toggleTheme()" title="Tema claro/oscuro">${darkNow ? '☀️' : '🌙'}</button>
     </div>
   </header>
   <main class="main-body">
-    <div class="xmas-garland" aria-hidden="true"><svg class="xmas-garland-svg" viewBox="0 0 1440 24" preserveAspectRatio="xMidYMin slice"><path d="${wirePath}" class="xmas-wire" fill="none" stroke-width="1.25"/>${bulbsSvg}</svg></div>
     <div class="split-50" style="margin-top:4px">
       <div>
         <div class="card cyan">
@@ -2867,19 +2806,10 @@ function norm(s){return String(s||'').toLowerCase().normalize('NFD').replace(/[\
 const EX_HAY=EX.map(function(x){return norm(x[0]+' '+x[1]);});
 function esc(s){return String(s||'').replace(/[&<>"']/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]||c;});}
 function toast(msg){const el=document.getElementById('toastEl');el.textContent=msg;el.classList.remove('hidden');clearTimeout(window._tId);window._tId=setTimeout(function(){el.classList.add('hidden');},2800);}
-function isXmasSeason(){const d=new Date();return d.getMonth()===11&&d.getDate()>=1&&d.getDate()<=31;}
-(function initThemeAndXmas(){
-  if(!isXmasSeason()){document.documentElement.classList.remove('md-xmas');var xb=document.getElementById('xmasBtn');if(xb)xb.classList.add('hidden');}
-})();
 function toggleTheme(){
   const cur=document.documentElement.getAttribute('data-theme')==='dark'?'light':'dark';
   document.documentElement.setAttribute('data-theme',cur);
   document.getElementById('themeBtn').textContent=cur==='dark'?'☀️':'🌙';
-}
-function toggleXmas(){
-  if(!isXmasSeason())return;
-  const on=document.documentElement.classList.toggle('md-xmas');
-  toast(on?'Modo navideño activado':'Modo navideño desactivado');
 }
 function tierInfo(t){
   if(t===0)return{card:'red',sub:'',badge:'b-err',label:'NO DISP.',status:'No disponible por el momento',doc:'NO DISPONIBLE'};
@@ -7544,7 +7474,7 @@ async function copyTxt(){
   }
 
   /* ============================================================================
-     6. CARGAS (Cartera Asignada, Excel Upload, Depurar con PIN, Columnas Extra)
+     6. CARGAS (Cartera Asignada, Excel Upload, Depurar con PIN)
   ============================================================================ */
   function renderCargas() {
     const bulk = [...State.clients].sort((a, b) => a.code.localeCompare(b.code)).map((c) => `${c.code} ${c.name}`).join('\n');
@@ -7585,12 +7515,16 @@ async function copyTxt(){
           </div>
           <p style="font-size:12px;color:var(--muted);margin:0 0 10px 0">Procesamiento 100% local en tu navegador con SheetJS o sincronización desde Drive.</p>
           <div class="subcard" style="border-color:var(--cyan);margin-bottom:10px">
-            <div style="font-weight:800;font-size:13px;margin-bottom:2px">☁️ Sincronización Manual · Google Drive</div>
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:3px">
+              <div style="font-weight:800;font-size:13px">☁️ Sincronización · Google Drive</div>
+              <span class="badge b-info">Auto L–V · 9:00 a.m.</span>
+            </div>
             <div style="font-size:11.5px;color:var(--muted);margin-bottom:8px">
-              ${State.meta.driveLastSync ? `Última sinc.: ${esc(State.meta.driveLastSync)}` : 'Toca el botón cuando quieras descargar los reportes actualizados desde Drive.'}
+              ${State.meta.driveLastSync ? `Última sinc.: ${esc(State.meta.driveLastSync)}` : 'Sin sincronizaciones aún.'}
+              ${State.meta.autoSync9amStamp ? ` · Auto 9 a.m.: ${esc(State.meta.autoSync9amStamp)}` : ' · Se sincroniza automáticamente de lunes a viernes a partir de las 9:00 a.m.'}
             </div>
             <button class="btn btn-pri btn-sm" style="width:100%" onclick="syncFromDrive(false)" ${isDriveSyncing ? 'disabled' : ''}>
-              ${isDriveSyncing ? '⏳ Sincronizando desde Drive...' : '☁️ Sincronizar desde Drive'}
+              ${isDriveSyncing ? '⏳ Sincronizando desde Drive...' : '☁️ Sincronizar ahora desde Drive'}
             </button>
           </div>
           ${(() => {
@@ -7612,14 +7546,6 @@ async function copyTxt(){
               })
               .join('');
           })()}
-        </div>
-
-        <div class="card purple">
-          <div class="sec-head"><h3 class="sec-title">Columnas Extra Personalizadas</h3><span class="badge b-purple">Excel .xlsx</span></div>
-          <label class="field-lbl">Cobranza</label><input id="extCob" class="inp" value="${esc(State.meta.extraCob || 'Sucursal')}" style="margin-bottom:8px"/>
-          <label class="field-lbl">Envíos</label><input id="extEnv" class="inp" value="${esc(State.meta.extraEnv || 'Sucursal')}" style="margin-bottom:8px"/>
-          <label class="field-lbl">Ventas</label><input id="extVen" class="inp" value="${esc(State.meta.extraVen || 'Sucursal')}" style="margin-bottom:10px"/>
-          <button class="btn btn-purple btn-sm" style="width:100%" onclick="saveExtraCols()">💾 Guardar Columnas Extra</button>
         </div>
       </div>
     </div>`;
@@ -7731,13 +7657,6 @@ async function copyTxt(){
     renderTabContent();
     toast('Cartera de clientes limpiada por completo');
   }
-  function saveExtraCols() {
-    State.meta.extraCob = (document.getElementById('extCob') as HTMLInputElement).value.trim() || 'Sucursal';
-    State.meta.extraEnv = (document.getElementById('extEnv') as HTMLInputElement).value.trim() || 'Sucursal';
-    State.meta.extraVen = (document.getElementById('extVen') as HTMLInputElement).value.trim() || 'Sucursal';
-    saveKey(LS_KEYS.META, State.meta);
-    toast('Columnas extra guardadas');
-  }
 
   // ---------- Depurar Protegido con PIN ----------
   function openPurgePinModal() {
@@ -7796,6 +7715,10 @@ async function copyTxt(){
     State.meta.finMeta = 'Sin corte de finanzas';
     State.meta.finHub = 'Depurado (0 registros)';
     State.meta.driveLastSync = '';
+    State.meta.autoSync9amDate = '';
+    State.meta.autoSync9amStamp = '';
+    State.meta.autoSync9amCount = 0;
+    State.meta.autoSync9amPendingNotice = false;
     [LS_KEYS.INVENTORY, LS_KEYS.RECEIVABLES, LS_KEYS.SHIPMENTS, LS_KEYS.SALES, LS_KEYS.DESGLOSE, LS_KEYS.FINANZAS].forEach((k) => saveKey(k, []));
     try {
       localStorage.removeItem(LS_KEYS.DRIVE_MODS);
@@ -8264,7 +8187,32 @@ async function copyTxt(){
         : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
     return new File([bytes], safeName, {type: mime});
   }
-  async function syncFromDrive(silent = false) {
+  function buildMorningSyncMessage(count: number, stamp: string) {
+    if (count > 0) {
+      return `✅ Actualización automática 9:00 a.m. realizada: ${count} reporte${count === 1 ? '' : 's'} actualizado${count === 1 ? '' : 's'}${stamp ? ` (${stamp})` : ''}.`;
+    }
+    return `✅ Actualización automática 9:00 a.m. completada: tus reportes ya estaban al día${stamp ? ` (${stamp})` : ''}.`;
+  }
+  function showPendingMorningSyncNotice() {
+    if (!isSessionValid() || !State.meta.autoSync9amPendingNotice) return;
+    const msg = buildMorningSyncMessage(Number(State.meta.autoSync9amCount) || 0, String(State.meta.autoSync9amStamp || ''));
+    State.meta.autoSync9amPendingNotice = false;
+    saveKey(LS_KEYS.META, State.meta);
+    toast(msg, 6000);
+  }
+  async function maybeRunScheduledMorningSync() {
+    const now = new Date();
+    const dow = now.getDay(); // 1=Lun .. 5=Vie
+    if (dow < 1 || dow > 5) return;
+    if (now.getHours() < 9) return;
+    if (State.meta.autoSync9amDate === todayISO()) return;
+    if (isSessionValid() && State.auth?.isDemo) return;
+    if (isDriveSyncing) return;
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+    await syncFromDrive(true, {auto9am: true});
+  }
+  async function syncFromDrive(silent = false, opts?: {auto9am?: boolean}) {
+    const isAuto9am = !!opts?.auto9am;
     if (isDriveSyncing) {
       if (!silent) toast('Sincronización con Drive en curso...');
       return;
@@ -8327,12 +8275,35 @@ async function copyTxt(){
       }
 
       saveDriveModDates(savedMods);
-      State.meta.driveLastSync = nowStamp();
+      const syncStamp = nowStamp();
+      State.meta.driveLastSync = syncStamp;
       if (data.actualizado) State.meta.driveApiUpdated = String(data.actualizado);
+      if (isAuto9am && failedCount === 0) {
+        State.meta.autoSync9amDate = todayISO();
+        State.meta.autoSync9amStamp = syncStamp;
+        State.meta.autoSync9amCount = updatedCount;
+        State.meta.autoSync9amPendingNotice = true;
+      }
       saveKey(LS_KEYS.META, State.meta);
 
       isDriveSyncing = false;
-      if (updatedCount > 0) {
+      if (isAuto9am && failedCount === 0) {
+        if (isSessionValid()) {
+          updateTopBar();
+          renderTabContent();
+          if (updatedCount > 0) playUploadSuccessSound();
+          showPendingMorningSyncNotice();
+        }
+        if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+          try {
+            new Notification('MD SUITE MCL V5.3', {
+              body: buildMorningSyncMessage(updatedCount, syncStamp),
+            });
+          } catch {
+            // Ignorar si el navegador bloquea Notification constructor
+          }
+        }
+      } else if (updatedCount > 0) {
         if (!silent) playUploadSuccessSound();
         if (isSessionValid()) {
           updateTopBar();
@@ -8654,20 +8625,6 @@ async function copyTxt(){
           <button class="seg-tab ${State.themeMode === 'LIGHT' ? 'active' : ''}" onclick="setThemeMode('LIGHT');openAppInfoModal()">Claro</button>
           <button class="seg-tab ${State.themeMode === 'DARK' ? 'active' : ''}" onclick="setThemeMode('DARK');openAppInfoModal()">Oscuro</button>
         </div>
-        ${
-          isChristmasSeason()
-            ? `<div class="divider"></div>
-        <div class="switch-row">
-          <div class="switch-meta">
-            <div class="switch-title">🎄 Modo navideño (hasta 31 dic)</div>
-            <div class="switch-desc">Serie de luces sutiles en el encabezado sin afectar tu trabajo</div>
-          </div>
-          <button type="button" role="switch" aria-checked="${getChristmasPref()}" class="md-switch ${getChristmasPref() ? 'on' : ''}" onclick="toggleChristmasPref()">
-            <span class="md-switch-thumb"></span>
-          </button>
-        </div>`
-            : ''
-        }
       </div>
 
       ${(() => {
@@ -8805,7 +8762,6 @@ async function copyTxt(){
     State,
     toggleThemeQuick,
     setThemeMode,
-    toggleChristmasPref,
     toggleSoundQuick,
     toggleSoundPref,
     submitLogin,
@@ -8896,7 +8852,6 @@ async function copyTxt(){
     saveBulkClients,
     openClearClientsPinModal,
     verifyPinAndClearClients,
-    saveExtraCols,
     openPurgePinModal,
     verifyPinAndPurge,
     handleExcelUpload,
@@ -8928,7 +8883,7 @@ async function copyTxt(){
   // ---------- Arranque ----------
   loadLocalData();
   applyTheme();
-  setInterval(applyChristmasMode, 60 * 60 * 1000);
+  setInterval(() => void maybeRunScheduledMorningSync(), 60 * 1000);
   attachButtonClickSoundListener();
   const tabContentEl = document.getElementById('tabContent');
   if (tabContentEl) {
@@ -8945,6 +8900,10 @@ async function copyTxt(){
   }
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden') saveWorkspaceSnapshotNow();
+    else if (document.visibilityState === 'visible') {
+      showPendingMorningSyncNotice();
+      void maybeRunScheduledMorningSync();
+    }
   });
   window.addEventListener('pagehide', saveWorkspaceSnapshotNow);
   window.addEventListener('beforeunload', saveWorkspaceSnapshotNow);
@@ -8958,6 +8917,9 @@ async function copyTxt(){
     syncDefaultDates(false);
     void applyPendingWidgetNavigation();
     syncAndroidWidget();
+    showPendingMorningSyncNotice();
+    void maybeRunScheduledMorningSync();
   });
   renderAuthOrApp();
+  void maybeRunScheduledMorningSync();
 }
