@@ -3,6 +3,14 @@ import {registerSW} from 'virtual:pwa-register';
 import App from './App.tsx';
 import './index.css';
 
+if (import.meta.env.DEV && typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+  navigator.serviceWorker.getRegistrations().then((regs) => {
+    regs.forEach((reg) => {
+      reg.unregister().catch(() => {});
+    });
+  }).catch(() => {});
+}
+
 const UPDATE_CHECK_INTERVAL_MS = 30 * 60 * 1000;
 let lastUpdateCheckAt = 0;
 

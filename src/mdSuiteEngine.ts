@@ -41,6 +41,45 @@ import {
   setSoundPrefs,
   type SoundPrefs,
 } from './soundEffects';
+import {
+  TASK_CATEGORY_META,
+  TASK_CATEGORY_ORDER,
+  TASK_PRIORITY_META,
+  TASK_PRIORITY_ORDER,
+  TASK_STATUS_META,
+  TASK_STATUS_ORDER,
+  buildJornadaClipboardText,
+  classifyTaskForJornada,
+  countBusinessDaysOverdue,
+  getNextMondayISO,
+  getNextMxBusinessDayISO,
+  getWeekRangeISO,
+  isTaskOpen,
+  isTaskOverdue,
+  normalizeTaskCategory,
+  normalizeTaskPriority,
+  normalizeTaskStatus,
+  sortTasksByPriorityAndDue,
+  type AsesorTask,
+  type AsesorTaskCategory,
+  type AsesorTaskLinkType,
+  type AsesorTaskPriority,
+  type AsesorTaskStatus,
+} from './asesorTasksHelper';
+import {
+  getNotifFiredMap,
+  getNotificationPermissionState,
+  getNotifPrefs,
+  isAndroidNative,
+  isMxBusinessDay,
+  markNotifFired,
+  requestNotificationPermission,
+  saveNotifPrefs,
+  scheduleAndroidBusinessNotifications,
+  sendSystemNotification,
+  type NotificationPermissionState,
+  type NotificationPrefs,
+} from './notificationsHelper';
 
 let initialized = false;
 
@@ -87,11 +126,14 @@ export function initMdSuite() {
     MAIL_LOG_META: 'md5_mail_dispatch_meta',
     ASESOR_LEDGER: 'md5_asesor_ledger',
     ASESOR_LEDGER_META: 'md5_asesor_ledger_meta',
+    ASESOR_TASKS: 'md5_asesor_tasks',
+    ASESOR_TASKS_META: 'md5_asesor_tasks_meta',
   };
   let isDriveSyncing = false;
   let isMailLogSyncing = false;
   let isClientsSyncing = false;
   let isAsesorCloudSyncing = false;
+  let isTasksCloudSyncing = false;
 
   // ---------- Datos Iniciales Precargados (3 Clientes de Ejemplo + Muestras) ----------
   const DEFAULT_CLIENTS = (
@@ -168,7 +210,7 @@ export function initMdSuite() {
   const State: any = {
     tab: 'asesor',
     themeMode: localStorage.getItem(LS_KEYS.THEME) || 'AUTO',
-    asesorSub: 'CONTROL',
+    asesorSub: 'JORNADA',
     asesorMonth: '',
     asesorFilterStatus: 'ALL',
     asesorSearch: '',
@@ -181,6 +223,19 @@ export function initMdSuite() {
       lastBackupAt: '',
       pendingSync: false,
     },
+    asesorTasks: [] as AsesorTask[],
+    asesorTasksMeta: {
+      seq: 1,
+      lastCloudSyncAt: '',
+      pendingSync: false,
+    },
+    asesorTaskHorizon: 'SEMANA',
+    asesorTaskCat: 'ALL',
+    asesorTaskPrio: 'ALL',
+    asesorTaskLink: 'ALL',
+    asesorTaskSearch: '',
+    jornadaCat: 'ALL',
+    jornadaShowDone: false,
     auth: {activated: false, loggedIn: false, isDemo: false, demoExpiresAt: 0, fullName: '', email: '', username: '', advisorName: '', pinHash: '', activationKey: ''},
     mdusSeq: 1,
     clients: [],
@@ -742,7 +797,7 @@ export function initMdSuite() {
       v: 1,
       savedAt: Date.now(),
       tab: VALID_WORKSPACE_TABS.has(State.tab) ? State.tab : 'asesor',
-      asesorSub: State.asesorSub || 'CONTROL',
+      asesorSub: State.asesorSub || 'JORNADA',
       asesorMonth: State.asesorMonth || '',
       asesorFilterStatus: State.asesorFilterStatus || 'ALL',
       asesorSearch: State.asesorSearch || '',
@@ -855,7 +910,8 @@ export function initMdSuite() {
       const ws = JSON.parse(raw);
       if (!ws || typeof ws !== 'object') return;
       if (typeof ws.tab === 'string' && VALID_WORKSPACE_TABS.has(ws.tab)) State.tab = ws.tab;
-      if (typeof ws.asesorSub === 'string') State.asesorSub = ws.asesorSub;
+      if (typeof ws.asesorSub === 'string' && ['JORNADA', 'TAREAS'].includes(ws.asesorSub)) State.asesorSub = ws.asesorSub;
+      else if (ws.asesorSub === 'CONTROL') State.asesorSub = 'JORNADA';
       if (typeof ws.asesorMonth === 'string' && /^\d{4}-\d{2}$/.test(ws.asesorMonth)) State.asesorMonth = ws.asesorMonth;
       if (typeof ws.asesorFilterStatus === 'string') State.asesorFilterStatus = ws.asesorFilterStatus;
       if (typeof ws.asesorSearch === 'string') State.asesorSearch = ws.asesorSearch;
@@ -879,7 +935,7 @@ export function initMdSuite() {
       if (Array.isArray(ws.pubCart)) {
         State.pubCart = new Map(ws.pubCart.filter((e: any) => Array.isArray(e) && e.length === 2));
       }
-      if (['FILTRO', 'CORREO', 'ALERTAS'].includes(ws.cobSub)) State.cobSub = ws.cobSub;
+      if (['FILTRO', 'CORREO', 'CONTROL', 'ALERTAS'].includes(ws.cobSub)) State.cobSub = ws.cobSub;
       if (['ALL', 'DAY', 'MONTH'].includes(ws.cobPeriod)) State.cobPeriod = ws.cobPeriod;
       if (Array.isArray(ws.cobDays)) State.cobDays = ws.cobDays.filter((x: any) => typeof x === 'string');
       if (typeof ws.cobStart === 'string' && ws.cobStart) State.cobStart = ws.cobStart;
@@ -1045,6 +1101,15 @@ export function initMdSuite() {
       lastBackupAt: '',
       pendingSync: false,
       ...(savedAsesorMeta && typeof savedAsesorMeta === 'object' ? savedAsesorMeta : {}),
+    };
+    const savedAsesorTasks = readJ(LS_KEYS.ASESOR_TASKS, []);
+    State.asesorTasks = Array.isArray(savedAsesorTasks) ? savedAsesorTasks : [];
+    const savedAsesorTasksMeta = readJ(LS_KEYS.ASESOR_TASKS_META, null);
+    State.asesorTasksMeta = {
+      seq: 1,
+      lastCloudSyncAt: '',
+      pendingSync: false,
+      ...(savedAsesorTasksMeta && typeof savedAsesorTasksMeta === 'object' ? savedAsesorTasksMeta : {}),
     };
     if (!State.asesorMonth || !/^\d{4}-\d{2}$/.test(State.asesorMonth)) {
       State.asesorMonth = currentYM();
@@ -1731,6 +1796,7 @@ export function initMdSuite() {
     if (ub) ub.textContent = badge;
     const cc = document.getElementById('topClientsCount');
     if (cc) cc.textContent = String(State.clients.length);
+    updateNotificationBellBadge();
   }
   function renderNavigation() {
     const makeBtns = () =>
@@ -2184,12 +2250,12 @@ export function initMdSuite() {
       State.asesorMeta.lastCloudStatus = 'Sin conexión (cambios guardados localmente)';
       saveKey(LS_KEYS.ASESOR_LEDGER_META, State.asesorMeta);
       if (!silent) toast('Sin internet: el tablero quedó guardado localmente y pendiente de respaldo.');
-      if (State.tab === 'asesor') renderTabContent();
+      if (State.tab === 'cobranza' || State.tab === 'asesor') renderTabContent();
       return;
     }
     reconcileAsesorLedger(true);
     isAsesorCloudSyncing = true;
-    if (!silent && State.tab === 'asesor') renderTabContent();
+    if (!silent && (State.tab === 'cobranza' || State.tab === 'asesor')) renderTabContent();
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
     const timeoutId = controller ? setTimeout(() => controller.abort(), 30000) : null;
     try {
@@ -2304,7 +2370,7 @@ export function initMdSuite() {
     } finally {
       if (timeoutId) clearTimeout(timeoutId);
       isAsesorCloudSyncing = false;
-      if (State.tab === 'asesor') renderTabContent();
+      if (State.tab === 'cobranza' || State.tab === 'asesor') renderTabContent();
     }
   }
   async function triggerAsesorBackupNow() {
@@ -2327,7 +2393,7 @@ export function initMdSuite() {
       saveKey(LS_KEYS.ASESOR_LEDGER_META, State.asesorMeta);
       playUploadSuccessSound();
       toast(`Respaldo creado: ${data.backupName}`, 4500);
-      if (State.tab === 'asesor') renderTabContent();
+      if (State.tab === 'cobranza' || State.tab === 'asesor') renderTabContent();
     } catch (e: any) {
       toast(`No se pudo crear respaldo: ${e?.message || 'revisa Script Nube'}`, 4500);
     }
@@ -2341,6 +2407,8 @@ export function initMdSuite() {
       buildAsesorExcelRows(),
       State.asesorMonth || currentYM(),
       getAsesorAdvisorName(),
+      State.asesorTasks || [],
+      todayISO(),
     );
     await saveWorkbookXlsx(wb, filename, xlsxLib);
   }
@@ -2359,12 +2427,13 @@ export function initMdSuite() {
         1. Abre tu proyecto de <b>Google Apps Script</b> (el mismo que ya usas para Drive).<br/>
         2. Reemplaza la función <b>doPost</b> anterior por este código (conserva tu <b>doGet</b> intacto) y guarda.<br/>
         3. Pulsa <b>Implementar → Administrar implementaciones → Editar → Nueva versión → Implementar</b>.<br/>
-        4. Para activar el respaldo automático diario a las <b>9:00 p.m.</b>, ejecuta una sola vez <b>instalarRespaldoDiario9PM</b> desde el editor.
+        4. Para activar el respaldo automático diario a las <b>9:00 p.m.</b> (incluye Entregas, Jornada y Tareas), ejecuta una sola vez <b>instalarRespaldoDiario9PM</b> desde el editor.<br/>
+        5. Para recibir recordatorios por correo en días hábiles <b>10:00 a.m.</b> (clientes sin compra) y <b>6:00 p.m.</b> (envío de guías) con la app cerrada, ejecuta una sola vez <b>instalarRecordatoriosHabiles</b>.
       </div>
       <textarea class="inp mono" readonly rows="10" style="font-size:11px;line-height:1.35;margin-bottom:10px" onclick="this.select()">${esc(code)}</textarea>
       <div class="grid-2" style="margin-bottom:8px">
         <button type="button" class="btn btn-pri btn-sm" onclick="copyText(window._tmpAsesorAppsScript,'Código Apps Script copiado')">📋 Copiar Código</button>
-        <button type="button" class="btn btn-green btn-sm" onclick="closeModal();syncAsesorLedgerWithCloud(false)">↻ Probar Sincronización</button>
+        <button type="button" class="btn btn-green btn-sm" onclick="closeModal();syncAsesorAllCloud(false)">↻ Probar Sincronización</button>
       </div>
       <button type="button" class="btn btn-sec btn-sm" style="width:100%" onclick="triggerAsesorBackupNow()">🛡️ Crear respaldo congelado ahora</button>
       ${State.asesorMeta.sheetUrl ? `<div style="margin-top:8px;text-align:center"><a href="${esc(State.asesorMeta.sheetUrl)}" target="_blank" rel="noopener" style="font-size:12px;color:var(--primary);font-weight:700">Abrir Google Sheet en Drive ↗</a></div>` : ''}
@@ -2547,6 +2616,25 @@ export function initMdSuite() {
       .join('') + (filtered.length > visible.length ? `<div style="text-align:center;font-size:11.5px;color:var(--muted);padding:8px">Mostrando ${visible.length} de ${filtered.length}. Usa el buscador para filtrar más rápido.</div>` : '');
   }
   function renderAsesor(): string {
+    const sub = ['JORNADA', 'TAREAS'].includes(State.asesorSub) ? State.asesorSub : 'JORNADA';
+    const liveTasks = (State.asesorTasks || []).filter((t: AsesorTask) => !t.deleted);
+    const todayIso = todayISO();
+    const jCount = liveTasks.filter((t: AsesorTask) => {
+      const c = classifyTaskForJornada(t, todayIso);
+      return c === 'OVERDUE' || c === 'TODAY';
+    }).length;
+    const tOpenCount = liveTasks.filter((t: AsesorTask) => isTaskOpen(t)).length;
+    const subTabsHtml = `
+      <div class="seg-tabs asesor-subtabs">
+        <button type="button" class="seg-tab ${sub === 'JORNADA' ? 'active' : ''}" onclick="setAsesorSubTab('JORNADA')">Jornada de Hoy${jCount ? ` <span class="asesor-tab-badge">${jCount}</span>` : ''}</button>
+        <button type="button" class="seg-tab ${sub === 'TAREAS' ? 'active' : ''}" onclick="setAsesorSubTab('TAREAS')">Tareas${tOpenCount ? ` <span class="asesor-tab-badge">${tOpenCount}</span>` : ''}</button>
+      </div>`;
+
+    if (sub === 'TAREAS') return subTabsHtml + renderAsesorTareas();
+    return subTabsHtml + renderAsesorJornada();
+  }
+
+  function renderAsesorControl(): string {
     reconcileAsesorLedger(false);
     const ym = State.asesorMonth || currentYM();
     const [yStr, mStr] = ym.split('-');
@@ -2597,11 +2685,6 @@ export function initMdSuite() {
         : `<span class="badge b-neutral">Solo local</span>`;
 
     return `
-      <div class="seg-tabs">
-        <button type="button" class="seg-tab active">Control de Entregas</button>
-        <button type="button" class="seg-tab" onclick="toast('Próximamente: pestañas de seguimiento a pendientes')">+ Pendientes</button>
-      </div>
-
       <div class="asesor-hero">
         <div style="min-width:0">
           <div class="asesor-hero-title">Centro de Control · ${esc(getAsesorAdvisorName())}</div>
@@ -2618,8 +2701,8 @@ export function initMdSuite() {
       </div>
 
       <div class="asesor-actions-bar" style="margin-bottom:12px">
-        <button type="button" class="btn btn-pri btn-sm" onclick="syncAsesorLedgerWithCloud(false)" ${isAsesorCloudSyncing ? 'disabled' : ''}>
-          ${isAsesorCloudSyncing ? '⏳ Sincronizando...' : '↻ Sincronizar Nube'}
+        <button type="button" class="btn btn-pri btn-sm" onclick="syncAsesorAllCloud(false)" ${isAsesorCloudSyncing || isTasksCloudSyncing ? 'disabled' : ''}>
+          ${isAsesorCloudSyncing || isTasksCloudSyncing ? '⏳ Sincronizando...' : '↻ Sincronizar Nube'}
         </button>
         <button type="button" class="btn btn-green btn-sm" onclick="exportAsesorExcelNow()">⬇️ Exportar Excel</button>
         <button type="button" class="btn btn-sec btn-sm" onclick="openAsesorCloudScriptModal()">⚙️ Script Nube (9 p.m.)</button>
@@ -2716,6 +2799,665 @@ export function initMdSuite() {
         <div id="asesorListWrap">${buildAsesorListHtml()}</div>
       </div>
     `;
+  }
+
+  /* ============================================================================
+     0B. ASESOR · JORNADA DE HOY Y TAREAS (Clientes & Motodrive + Sync Nube 9 p.m.)
+  ============================================================================ */
+  function setAsesorSubTab(sub: 'JORNADA' | 'TAREAS') {
+    if (!['JORNADA', 'TAREAS'].includes(sub)) return;
+    State.asesorSub = sub;
+    saveWorkspaceSnapshotNow();
+    renderTabContent();
+  }
+
+  function persistAsesorTasks(markPending = true) {
+    if (markPending) State.asesorTasksMeta.pendingSync = true;
+    saveKey(LS_KEYS.ASESOR_TASKS, State.asesorTasks);
+    saveKey(LS_KEYS.ASESOR_TASKS_META, State.asesorTasksMeta);
+    updateNotificationBellBadge();
+  }
+
+  async function syncAsesorTasksWithCloud(silent = true) {
+    if (isTasksCloudSyncing) return;
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      State.asesorTasksMeta.pendingSync = true;
+      saveKey(LS_KEYS.ASESOR_TASKS_META, State.asesorTasksMeta);
+      if (!silent) toast('Sin internet: tus tareas quedaron guardadas localmente y pendientes de respaldo.');
+      return;
+    }
+    isTasksCloudSyncing = true;
+    if (!silent && State.tab === 'asesor') renderTabContent();
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timeoutId = controller ? setTimeout(() => controller.abort(), 30000) : null;
+    try {
+      const res = await fetch(DRIVE_SYNC_URL, {
+        method: 'POST',
+        headers: {'Content-Type': 'text/plain;charset=utf-8'},
+        body: JSON.stringify({
+          token: DRIVE_SYNC_TOKEN,
+          action: 'syncAsesorTasks',
+          tasks: State.asesorTasks || [],
+        }),
+        signal: controller?.signal,
+        cache: 'no-store',
+      });
+      const text = await res.text();
+      let data: any = null;
+      try {
+        data = JSON.parse(text);
+      } catch {
+        data = null;
+      }
+      if (!res.ok || !data || data.ok !== true) {
+        throw new Error(data?.error || data?.message || 'Actualiza el Script de Google Drive (botón ⚙️ Script Nube)');
+      }
+      if (Array.isArray(data.tasks)) {
+        const localById = new Map<string, AsesorTask>((State.asesorTasks || []).map((t: AsesorTask) => [t.id, t]));
+        let maxSeq = Number(State.asesorTasksMeta.seq) || 1;
+        for (const ct of data.tasks) {
+          const id = String(ct?.id || '').trim();
+          if (!id) continue;
+          const seq = Number(ct?.seq) || 0;
+          if (seq >= maxSeq) maxSeq = seq + 1;
+          const cloudTs = new Date(ct?.updatedAt || 0).getTime() || 0;
+          const normalized: AsesorTask = {
+            id,
+            seq: seq || maxSeq++,
+            linkType: String(ct.linkType || 'CLIENTE').toUpperCase() === 'MOTODRIVE' ? 'MOTODRIVE' : 'CLIENTE',
+            clientCode: String(ct.clientCode || '').trim().toUpperCase(),
+            clientName: String(ct.clientName || '').trim(),
+            category: normalizeTaskCategory(ct.category),
+            title: String(ct.title || '').trim(),
+            notes: String(ct.notes || '').trim(),
+            priority: normalizeTaskPriority(ct.priority),
+            status: normalizeTaskStatus(ct.status),
+            dueDate: excelDateToISO(ct.dueDate || '') || todayISO(),
+            createdAt: String(ct.createdAt || new Date().toISOString()),
+            completedAt: String(ct.completedAt || ''),
+            updatedAt: String(ct.updatedAt || new Date().toISOString()),
+            editedIn: String(ct.editedIn || 'NUBE').toUpperCase() === 'NUBE' ? 'NUBE' : 'APP',
+            deleted: !!ct.deleted,
+          };
+          const existing = localById.get(id);
+          if (!existing) {
+            State.asesorTasks.push(normalized);
+            localById.set(id, normalized);
+          } else {
+            const localTs = new Date(existing.updatedAt || 0).getTime() || 0;
+            if (seq > 0) existing.seq = seq;
+            if (cloudTs > localTs) {
+              Object.assign(existing, normalized);
+            }
+          }
+        }
+        State.asesorTasksMeta.seq = maxSeq;
+      }
+      const stamp = nowStamp();
+      State.asesorTasksMeta.pendingSync = false;
+      State.asesorTasksMeta.lastCloudSyncAt = stamp;
+      if (data.url && !State.asesorMeta.sheetUrl) {
+        State.asesorMeta.sheetUrl = String(data.url);
+        saveKey(LS_KEYS.ASESOR_LEDGER_META, State.asesorMeta);
+      }
+      persistAsesorTasks(false);
+      if (!silent) {
+        const liveCnt = (State.asesorTasks || []).filter((t: AsesorTask) => !t.deleted).length;
+        toast(`Tareas sincronizadas con Google Sheets (${liveCnt} registros)`);
+      }
+    } catch (e: any) {
+      State.asesorTasksMeta.pendingSync = true;
+      saveKey(LS_KEYS.ASESOR_TASKS_META, State.asesorTasksMeta);
+      if (!silent) {
+        const errMsg = e?.name === 'AbortError' ? 'Tiempo agotado' : e?.message || 'Error de conexión';
+        toast(`Tareas guardadas localmente · Nube pendiente: ${errMsg}`, 4500);
+      }
+    } finally {
+      if (timeoutId) clearTimeout(timeoutId);
+      isTasksCloudSyncing = false;
+      if (State.tab === 'asesor') renderTabContent();
+    }
+  }
+
+  async function syncAsesorAllCloud(silent = false) {
+    await syncAsesorLedgerWithCloud(silent);
+    await syncAsesorTasksWithCloud(silent);
+  }
+
+  function renderTaskCardHtml(t: AsesorTask, todayIso: string, context: 'JORNADA' | 'TAREAS'): string {
+    const cat = TASK_CATEGORY_META[t.category] || TASK_CATEGORY_META.OTRO;
+    const prio = TASK_PRIORITY_META[t.priority] || TASK_PRIORITY_META.MEDIA;
+    const st = TASK_STATUS_META[t.status] || TASK_STATUS_META.PENDIENTE;
+    const overdue = isTaskOverdue(t, todayIso);
+    const done = t.status === 'COMPLETADA';
+    const delayDays = overdue ? countBusinessDaysOverdue(t.dueDate, todayIso) : 0;
+    const who = t.linkType === 'MOTODRIVE' ? '🏍️ Motodrive' : `🏢 ${t.clientName || t.clientCode || 'Cliente'}`;
+    const cardTone = done ? 'done' : overdue ? 'overdue' : t.priority === 'ALTA' ? 'prio-high' : t.priority === 'MEDIA' ? 'prio-med' : 'prio-low';
+
+    return `
+      <div class="task-card ${cardTone}">
+        <div class="task-card-top">
+          <button type="button" class="task-check-btn ${done ? 'checked' : ''}" onclick="toggleAsesorTaskDone('${esc(t.id)}')" title="${done ? 'Reabrir tarea' : 'Marcar como completada'}" aria-label="${done ? 'Reabrir tarea' : 'Completar tarea'}">
+            ${done ? '✓' : ''}
+          </button>
+          <div class="task-card-main" onclick="openAsesorTaskModal('${esc(t.id)}','${context}')">
+            <div class="task-card-badges">
+              <span class="badge ${cat.badgeCls}">${cat.icon} ${esc(cat.shortLabel)}</span>
+              <span class="badge ${prio.badgeCls}">${esc(prio.label)}</span>
+              ${overdue ? `<span class="badge b-err">⚠️ ${delayDays > 0 ? `${delayDays} d. háb. atraso` : 'Vencida'}</span>` : `<span class="badge ${st.badgeCls}">${esc(st.label)}</span>`}
+            </div>
+            <div class="task-card-title ${done ? 'strike' : ''}">${esc(t.title)}</div>
+            <div class="task-card-sub">
+              <span>${esc(who)}</span>
+              <span>· 📅 ${formatDMY(t.dueDate)}</span>
+            </div>
+            ${t.notes ? `<div class="task-card-notes">${esc(t.notes)}</div>` : ''}
+          </div>
+        </div>
+        <div class="task-card-actions">
+          ${!done ? `<button type="button" class="btn btn-sec btn-xs" onclick="rescheduleAsesorTaskTomorrow('${esc(t.id)}')">↪ Mañana hábil</button>` : ''}
+          <button type="button" class="btn btn-sec btn-xs" onclick="openAsesorTaskModal('${esc(t.id)}','${context}')">✏️ Editar</button>
+          <button type="button" class="btn btn-sec btn-xs task-del-btn" onclick="deleteAsesorTaskConfirm('${esc(t.id)}')">🗑️</button>
+        </div>
+      </div>`;
+  }
+
+  function renderAsesorJornada(): string {
+    const todayIso = todayISO();
+    const live: AsesorTask[] = (State.asesorTasks || []).filter((t: AsesorTask) => !t.deleted).sort(sortTasksByPriorityAndDue);
+    const catFilter = State.jornadaCat || 'ALL';
+    const matchesCat = (t: AsesorTask) => catFilter === 'ALL' || t.category === catFilter;
+
+    const allOverdue = live.filter((t: AsesorTask) => classifyTaskForJornada(t, todayIso) === 'OVERDUE');
+    const allToday = live.filter((t: AsesorTask) => classifyTaskForJornada(t, todayIso) === 'TODAY');
+    const allDoneToday = live.filter((t: AsesorTask) => classifyTaskForJornada(t, todayIso) === 'DONE_TODAY');
+    const highCount = [...allOverdue, ...allToday].filter((t) => t.priority === 'ALTA').length;
+
+    const overdue = allOverdue.filter(matchesCat);
+    const todayList = allToday.filter(matchesCat);
+    const doneToday = allDoneToday.filter(matchesCat);
+
+    const totalWork = allOverdue.length + allToday.length + allDoneToday.length;
+    const progressPct = totalWork > 0 ? Math.round((allDoneToday.length / totalWork) * 100) : 0;
+
+    const cloudBadge = State.asesorTasksMeta.pendingSync
+      ? `<span class="badge b-warn">☁️ Pendiente sync</span>`
+      : State.asesorTasksMeta.lastCloudSyncAt
+        ? `<span class="badge b-ok">☁️ ${esc(State.asesorTasksMeta.lastCloudSyncAt)}</span>`
+        : `<span class="badge b-neutral">Solo local</span>`;
+
+    return `
+      <div class="asesor-hero">
+        <div style="min-width:0">
+          <div class="asesor-hero-title">Jornada de Hoy · ${formatDMY(todayIso)}</div>
+          <div class="asesor-hero-sub">${allDoneToday.length} de ${totalWork} actividades cerradas hoy (${progressPct}%) · Arrastre automático de vencidas</div>
+          <div class="jornada-progress-track"><div class="jornada-progress-fill" style="width:${progressPct}%"></div></div>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          ${cloudBadge}
+        </div>
+      </div>
+
+      <div class="asesor-actions-bar" style="margin-bottom:12px">
+        <button type="button" class="btn btn-pri btn-sm" onclick="openAsesorTaskModal('','JORNADA')">+ Nueva actividad hoy</button>
+        <button type="button" class="btn btn-sec btn-sm" onclick="copyJornadaSummary()">📋 Copiar resumen</button>
+        <button type="button" class="btn btn-green btn-sm" onclick="exportAsesorExcelNow()">⬇️ Exportar Excel</button>
+        <button type="button" class="btn btn-sec btn-sm" onclick="syncAsesorAllCloud(false)" ${isAsesorCloudSyncing || isTasksCloudSyncing ? 'disabled' : ''}>${isTasksCloudSyncing ? '⏳ Sincronizando...' : '↻ Nube'}</button>
+      </div>
+
+      <div class="asesor-kpi-grid jornada-kpi-grid">
+        <div class="asesor-kpi" style="border-top-color:#DC2626">
+          <div class="asesor-kpi-lbl">Vencidas (arrastre)</div>
+          <div class="asesor-kpi-val" style="color:${allOverdue.length ? 'var(--red-text)' : 'var(--text)'}">${allOverdue.length}</div>
+        </div>
+        <div class="asesor-kpi" style="border-top-color:#0B5ED7">
+          <div class="asesor-kpi-lbl">Para hoy</div>
+          <div class="asesor-kpi-val">${allToday.length}</div>
+        </div>
+        <div class="asesor-kpi" style="border-top-color:#16A34A">
+          <div class="asesor-kpi-lbl">Completadas hoy</div>
+          <div class="asesor-kpi-val" style="color:var(--green-text)">${allDoneToday.length}</div>
+        </div>
+        <div class="asesor-kpi" style="border-top-color:#D97706">
+          <div class="asesor-kpi-lbl">Prioridad alta</div>
+          <div class="asesor-kpi-val" style="color:${highCount ? 'var(--amber-text)' : 'var(--text)'}">${highCount}</div>
+        </div>
+      </div>
+
+      <div class="chip-scroll" style="margin-bottom:10px">
+        <button type="button" class="chip ${catFilter === 'ALL' ? 'active' : ''}" onclick="State.jornadaCat='ALL';renderTabContent()">Todas (${allOverdue.length + allToday.length})</button>
+        ${TASK_CATEGORY_ORDER.map((k) => {
+          const m = TASK_CATEGORY_META[k];
+          const cnt = [...allOverdue, ...allToday].filter((t) => t.category === k).length;
+          return `<button type="button" class="chip ${catFilter === k ? 'active' : ''}" onclick="State.jornadaCat='${k}';renderTabContent()">${m.icon} ${esc(m.shortLabel)}${cnt ? ` (${cnt})` : ''}</button>`;
+        }).join('')}
+      </div>
+
+      ${overdue.length ? `
+        <div class="card task-group-card overdue-group">
+          <div class="sec-head" style="margin-bottom:8px">
+            <h3 class="sec-title" style="color:var(--red-text)">⚠️ Vencidas de días anteriores (${overdue.length})</h3>
+          </div>
+          ${overdue.map((t) => renderTaskCardHtml(t, todayIso, 'JORNADA')).join('')}
+        </div>` : ''}
+
+      <div class="card" style="border-left-color:#0B5ED7">
+        <div class="sec-head" style="margin-bottom:8px">
+          <h3 class="sec-title">📅 Pendientes de hoy (${todayList.length})</h3>
+          <button type="button" class="btn btn-sec btn-xs" onclick="openAsesorTaskModal('','JORNADA')">+ Agregar</button>
+        </div>
+        ${
+          todayList.length
+            ? todayList.map((t) => renderTaskCardHtml(t, todayIso, 'JORNADA')).join('')
+            : `<div class="task-empty">No tienes actividades pendientes para hoy${catFilter !== 'ALL' ? ' en esta categoría' : ''}. Toca <b>+ Nueva actividad hoy</b> para registrar una llamada, pedido, cotización o seguimiento.</div>`
+        }
+      </div>
+
+      ${allDoneToday.length ? `
+        <div class="card" style="border-left-color:#16A34A">
+          <button type="button" class="task-collapse-head" onclick="State.jornadaShowDone=!State.jornadaShowDone;renderTabContent()">
+            <span>✅ Completadas hoy (${doneToday.length})</span>
+            <span>${State.jornadaShowDone ? '▾ Ocultar' : '▸ Mostrar'}</span>
+          </button>
+          ${State.jornadaShowDone ? `<div style="margin-top:8px">${doneToday.map((t) => renderTaskCardHtml(t, todayIso, 'JORNADA')).join('')}</div>` : ''}
+        </div>` : ''}
+    `;
+  }
+
+  function filterAsesorTasksForView(live: AsesorTask[], todayIso: string): AsesorTask[] {
+    const horizon = State.asesorTaskHorizon || 'SEMANA';
+    const cat = State.asesorTaskCat || 'ALL';
+    const prio = State.asesorTaskPrio || 'ALL';
+    const link = State.asesorTaskLink || 'ALL';
+    const q = norm(State.asesorTaskSearch || '');
+    const week = getWeekRangeISO(todayIso);
+    const monthPrefix = todayIso.slice(0, 7);
+
+    return live
+      .filter((t) => {
+        if (horizon === 'VENCIDAS') {
+          if (!isTaskOverdue(t, todayIso)) return false;
+        } else if (horizon === 'SEMANA') {
+          if (!isTaskOpen(t)) return false;
+          const due = String(t.dueDate || '');
+          if (!(due <= week.end)) return false; // includes overdue + rest of week
+        } else if (horizon === 'MES') {
+          if (!isTaskOpen(t)) return false;
+          const due = String(t.dueDate || '');
+          if (!(due.startsWith(monthPrefix) || due < todayIso)) return false;
+        } else if (horizon === 'COMPLETADAS') {
+          if (t.status !== 'COMPLETADA') return false;
+        } else if (horizon === 'TODAS') {
+          // show all non-deleted
+        }
+        if (cat !== 'ALL' && t.category !== cat) return false;
+        if (prio !== 'ALL' && t.priority !== prio) return false;
+        if (link !== 'ALL' && t.linkType !== link) return false;
+        if (q) {
+          const hay = norm(`${t.title} ${t.notes} ${t.clientName} ${t.clientCode} ${TASK_CATEGORY_META[t.category]?.label || ''} ${t.linkType}`);
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      })
+      .sort(sortTasksByPriorityAndDue);
+  }
+
+  function buildAsesorTasksListHtml(): string {
+    const todayIso = todayISO();
+    const live = (State.asesorTasks || []).filter((t: AsesorTask) => !t.deleted);
+    const rows = filterAsesorTasksForView(live, todayIso);
+    if (!rows.length) {
+      return `<div class="task-empty">No hay tareas que coincidan con los filtros actuales. Toca <b>+ Nueva Tarea</b> para registrar un pendiente con un cliente o con Motodrive.</div>`;
+    }
+    return rows.map((t) => renderTaskCardHtml(t, todayIso, 'TAREAS')).join('');
+  }
+
+  function renderAsesorTasksListOnly() {
+    const el = document.getElementById('asesorTasksListWrap');
+    if (el) el.innerHTML = buildAsesorTasksListHtml();
+  }
+
+  function renderAsesorTareas(): string {
+    const todayIso = todayISO();
+    const live: AsesorTask[] = (State.asesorTasks || []).filter((t: AsesorTask) => !t.deleted);
+    const week = getWeekRangeISO(todayIso);
+    const monthPrefix = todayIso.slice(0, 7);
+
+    const openAll: AsesorTask[] = live.filter((t: AsesorTask) => isTaskOpen(t));
+    const overdueAll = openAll.filter((t: AsesorTask) => isTaskOverdue(t, todayIso));
+    const weekAll = openAll.filter((t: AsesorTask) => String(t.dueDate || '') <= week.end);
+    const doneMonth = live.filter((t: AsesorTask) => t.status === 'COMPLETADA' && String(t.completedAt || '').startsWith(monthPrefix));
+
+    const maxCatCnt = Math.max(1, ...TASK_CATEGORY_ORDER.map((k) => openAll.filter((t) => t.category === k).length));
+    const curHorizon = State.asesorTaskHorizon || 'SEMANA';
+    const curCat = State.asesorTaskCat || 'ALL';
+    const curPrio = State.asesorTaskPrio || 'ALL';
+    const curLink = State.asesorTaskLink || 'ALL';
+
+    const cloudBadge = State.asesorTasksMeta.pendingSync
+      ? `<span class="badge b-warn">☁️ Pendiente sync</span>`
+      : State.asesorTasksMeta.lastCloudSyncAt
+        ? `<span class="badge b-ok">☁️ ${esc(State.asesorTasksMeta.lastCloudSyncAt)}</span>`
+        : `<span class="badge b-neutral">Solo local</span>`;
+
+    return `
+      <div class="asesor-hero">
+        <div style="min-width:0">
+          <div class="asesor-hero-title">Tareas y Pendientes · Clientes y Motodrive</div>
+          <div class="asesor-hero-sub">${openAll.length} abiertas · ${overdueAll.length} vencidas · Semana ${formatDMY(week.start)} al ${formatDMY(week.end)}</div>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          ${cloudBadge}
+        </div>
+      </div>
+
+      <div class="asesor-actions-bar" style="margin-bottom:12px">
+        <button type="button" class="btn btn-pri btn-sm" onclick="openAsesorTaskModal('','TAREAS')">+ Nueva Tarea</button>
+        <button type="button" class="btn btn-sec btn-sm" onclick="syncAsesorAllCloud(false)" ${isAsesorCloudSyncing || isTasksCloudSyncing ? 'disabled' : ''}>${isTasksCloudSyncing ? '⏳ Sincronizando...' : '↻ Sincronizar Nube'}</button>
+        <button type="button" class="btn btn-green btn-sm" onclick="exportAsesorExcelNow()">⬇️ Exportar Excel</button>
+        <button type="button" class="btn btn-sec btn-sm" onclick="openAsesorCloudScriptModal()">⚙️ Script Nube (9 p.m.)</button>
+      </div>
+
+      <div class="asesor-kpi-grid jornada-kpi-grid">
+        <div class="asesor-kpi" style="border-top-color:#0B5ED7" onclick="State.asesorTaskHorizon='TODAS';renderTabContent()">
+          <div class="asesor-kpi-lbl">Activas totales</div>
+          <div class="asesor-kpi-val">${openAll.length}</div>
+        </div>
+        <div class="asesor-kpi" style="border-top-color:#DC2626" onclick="State.asesorTaskHorizon='VENCIDAS';renderTabContent()">
+          <div class="asesor-kpi-lbl">Vencidas</div>
+          <div class="asesor-kpi-val" style="color:${overdueAll.length ? 'var(--red-text)' : 'var(--text)'}">${overdueAll.length}</div>
+        </div>
+        <div class="asesor-kpi" style="border-top-color:#0F766E" onclick="State.asesorTaskHorizon='SEMANA';renderTabContent()">
+          <div class="asesor-kpi-lbl">Esta semana</div>
+          <div class="asesor-kpi-val">${weekAll.length}</div>
+        </div>
+        <div class="asesor-kpi" style="border-top-color:#16A34A" onclick="State.asesorTaskHorizon='COMPLETADAS';renderTabContent()">
+          <div class="asesor-kpi-lbl">Cerradas del mes</div>
+          <div class="asesor-kpi-val" style="color:var(--green-text)">${doneMonth.length}</div>
+        </div>
+      </div>
+
+      <div class="card" style="border-left-color:#0F766E">
+        <div class="sec-head" style="margin-bottom:6px">
+          <h3 class="sec-title">Pendientes abiertos por categoría</h3>
+          ${curCat !== 'ALL' ? `<button type="button" class="btn btn-sec btn-xs" onclick="State.asesorTaskCat='ALL';renderTabContent()">Ver todas</button>` : ''}
+        </div>
+        <div class="task-cat-bars">
+          ${TASK_CATEGORY_ORDER.map((k) => {
+            const m = TASK_CATEGORY_META[k];
+            const cnt = openAll.filter((t) => t.category === k).length;
+            const wPct = (cnt / maxCatCnt) * 100;
+            return `
+              <button type="button" class="asesor-bar-row ${curCat === k ? 'active' : ''}" style="border:0;background:transparent;width:100%;text-align:left" onclick="State.asesorTaskCat='${curCat === k ? 'ALL' : k}';renderTabContent()">
+                <span class="asesor-bar-name">${m.icon} ${esc(m.label)}</span>
+                <span class="asesor-bar-track"><span class="asesor-bar-fill" style="width:${wPct.toFixed(1)}%;background:${m.color}"></span></span>
+                <span class="asesor-bar-stat">${cnt}</span>
+              </button>`;
+          }).join('')}
+        </div>
+      </div>
+
+      <div class="card" style="border-left-color:#0B5ED7">
+        <div class="chip-scroll" style="margin-bottom:8px">
+          ${[
+            ['SEMANA', `Esta semana (${weekAll.length})`],
+            ['MES', 'Este mes'],
+            ['VENCIDAS', `⚠️ Vencidas (${overdueAll.length})`],
+            ['COMPLETADAS', '✅ Completadas'],
+            ['TODAS', 'Todas'],
+          ]
+            .map(([val, lbl]) => `<button type="button" class="chip ${curHorizon === val ? 'active' : ''}" onclick="State.asesorTaskHorizon='${val}';renderTabContent()">${lbl}</button>`)
+            .join('')}
+        </div>
+        <div class="grid-2" style="margin-bottom:8px">
+          <select class="sel" onchange="State.asesorTaskPrio=this.value;renderTabContent()">
+            <option value="ALL" ${curPrio === 'ALL' ? 'selected' : ''}>Prioridad: Todas</option>
+            ${TASK_PRIORITY_ORDER.map((p) => `<option value="${p}" ${curPrio === p ? 'selected' : ''}>Prioridad: ${TASK_PRIORITY_META[p].label}</option>`).join('')}
+          </select>
+          <select class="sel" onchange="State.asesorTaskLink=this.value;renderTabContent()">
+            <option value="ALL" ${curLink === 'ALL' ? 'selected' : ''}>Vínculo: Todos</option>
+            <option value="CLIENTE" ${curLink === 'CLIENTE' ? 'selected' : ''}>Solo Clientes</option>
+            <option value="MOTODRIVE" ${curLink === 'MOTODRIVE' ? 'selected' : ''}>Solo Motodrive</option>
+          </select>
+        </div>
+        <div class="row-gap" style="margin-bottom:10px">
+          <input class="inp" type="search" placeholder="Buscar por título, cliente, categoría o nota..." value="${esc(State.asesorTaskSearch || '')}" oninput="State.asesorTaskSearch=this.value;renderAsesorTasksListOnly()" />
+        </div>
+        <div id="asesorTasksListWrap">${buildAsesorTasksListHtml()}</div>
+      </div>
+    `;
+  }
+
+  function openAsesorTaskModal(taskId = '', _context = 'TAREAS') {
+    const existing = taskId ? (State.asesorTasks || []).find((t: AsesorTask) => t.id === taskId && !t.deleted) : null;
+    const todayIso = todayISO();
+    const linkType: AsesorTaskLinkType = existing ? existing.linkType : 'CLIENTE';
+    const cat: AsesorTaskCategory = existing ? existing.category : 'LLAMADA';
+    const prio: AsesorTaskPriority = existing ? existing.priority : 'MEDIA';
+    const status: AsesorTaskStatus = existing ? existing.status : 'PENDIENTE';
+    const dueDate = existing ? existing.dueDate : todayIso;
+    const nextBiz = getNextMxBusinessDayISO(todayIso);
+    const nextMon = getNextMondayISO(todayIso);
+
+    openModal(`
+      <div class="sec-head">
+        <div>
+          <h3 class="sec-title">${existing ? 'Editar Tarea' : 'Nueva Tarea / Actividad'}</h3>
+          <div style="font-size:11.5px;color:var(--muted)">Se refleja en Jornada de Hoy y se respalda a las 9:00 p.m.</div>
+        </div>
+        <button type="button" class="btn btn-sec btn-sm" onclick="closeModal()">✕</button>
+      </div>
+      <input type="hidden" id="taskEditId" value="${esc(existing?.id || '')}" />
+
+      <label class="field-lbl">Vínculo</label>
+      <div class="seg-tabs" style="margin-bottom:8px">
+        <button type="button" id="taskLinkBtnCli" class="seg-tab ${linkType === 'CLIENTE' ? 'active' : ''}" onclick="setTaskModalLinkType('CLIENTE')">🏢 Cliente</button>
+        <button type="button" id="taskLinkBtnMd" class="seg-tab ${linkType === 'MOTODRIVE' ? 'active' : ''}" onclick="setTaskModalLinkType('MOTODRIVE')">🏍️ Motodrive</button>
+      </div>
+      <input type="hidden" id="taskLinkType" value="${linkType}" />
+
+      <div id="taskClientWrap" class="${linkType === 'MOTODRIVE' ? 'hidden' : ''}" style="margin-bottom:8px">
+        <label class="field-lbl">Cliente de tu cartera</label>
+        <select id="taskClientSel" class="sel">${clientOptionsHtml(existing?.clientCode || '')}</select>
+      </div>
+
+      <div class="grid-2" style="margin-bottom:8px">
+        <div>
+          <label class="field-lbl">Categoría</label>
+          <select id="taskCatSel" class="sel">
+            ${TASK_CATEGORY_ORDER.map((k) => `<option value="${k}" ${cat === k ? 'selected' : ''}>${TASK_CATEGORY_META[k].icon} ${TASK_CATEGORY_META[k].label}</option>`).join('')}
+          </select>
+        </div>
+        <div>
+          <label class="field-lbl">Prioridad</label>
+          <select id="taskPrioSel" class="sel">
+            ${TASK_PRIORITY_ORDER.map((p) => `<option value="${p}" ${prio === p ? 'selected' : ''}>${TASK_PRIORITY_META[p].label}</option>`).join('')}
+          </select>
+        </div>
+      </div>
+
+      <label class="field-lbl">Título corto</label>
+      <input id="taskTitleIn" class="inp" maxlength="120" placeholder="Ej. Enviar cotización de balatas o confirmar pago..." value="${esc(existing?.title || '')}" style="margin-bottom:8px" />
+
+      <div class="grid-2" style="margin-bottom:6px">
+        <div>
+          <label class="field-lbl">Fecha compromiso</label>
+          <input id="taskDueIn" class="inp" type="date" value="${esc(dueDate)}" />
+        </div>
+        <div>
+          <label class="field-lbl">Estatus</label>
+          <select id="taskStatusSel" class="sel">
+            ${TASK_STATUS_ORDER.map((s) => `<option value="${s}" ${status === s ? 'selected' : ''}>${TASK_STATUS_META[s].label}</option>`).join('')}
+          </select>
+        </div>
+      </div>
+      <div class="chip-scroll" style="margin-bottom:8px">
+        <button type="button" class="chip" onclick="document.getElementById('taskDueIn').value='${todayIso}'">Hoy</button>
+        <button type="button" class="chip" onclick="document.getElementById('taskDueIn').value='${nextBiz}'">Mañana hábil</button>
+        <button type="button" class="chip" onclick="document.getElementById('taskDueIn').value='${nextMon}'">Próx. lunes</button>
+      </div>
+
+      <label class="field-lbl">Notas / detalle</label>
+      <textarea id="taskNotesIn" class="txa" rows="3" placeholder="Detalles de la llamada, pedido, promoción o discrepancia..." style="margin-bottom:10px">${esc(existing?.notes || '')}</textarea>
+
+      <div id="taskModalErr" style="font-size:12px;color:var(--red-text);font-weight:700;margin-bottom:8px"></div>
+      <div class="grid-2">
+        <button type="button" class="btn btn-sec" onclick="closeModal()">Cancelar</button>
+        <button type="button" class="btn btn-pri" onclick="saveAsesorTaskModal()">💾 Guardar</button>
+      </div>
+    `);
+    setTimeout(() => document.getElementById('taskTitleIn')?.focus(), 60);
+  }
+
+  function setTaskModalLinkType(type: AsesorTaskLinkType) {
+    const inp = document.getElementById('taskLinkType') as HTMLInputElement | null;
+    if (inp) inp.value = type;
+    document.getElementById('taskLinkBtnCli')?.classList.toggle('active', type === 'CLIENTE');
+    document.getElementById('taskLinkBtnMd')?.classList.toggle('active', type === 'MOTODRIVE');
+    document.getElementById('taskClientWrap')?.classList.toggle('hidden', type === 'MOTODRIVE');
+  }
+
+  function saveAsesorTaskModal() {
+    const id = String((document.getElementById('taskEditId') as HTMLInputElement | null)?.value || '').trim();
+    const linkType = (String((document.getElementById('taskLinkType') as HTMLInputElement | null)?.value || 'CLIENTE').toUpperCase() === 'MOTODRIVE'
+      ? 'MOTODRIVE'
+      : 'CLIENTE') as AsesorTaskLinkType;
+    const clientCode = linkType === 'CLIENTE' ? String((document.getElementById('taskClientSel') as HTMLSelectElement | null)?.value || '').trim().toUpperCase() : '';
+    const clientHit = linkType === 'CLIENTE' ? State.clients.find((c: any) => String(c.code || '').toUpperCase() === clientCode) : null;
+    const clientName = linkType === 'MOTODRIVE' ? 'Motodrive' : String(clientHit?.name || clientCode || '').trim();
+    const category = normalizeTaskCategory((document.getElementById('taskCatSel') as HTMLSelectElement | null)?.value || 'OTRO');
+    const priority = normalizeTaskPriority((document.getElementById('taskPrioSel') as HTMLSelectElement | null)?.value || 'MEDIA');
+    const status = normalizeTaskStatus((document.getElementById('taskStatusSel') as HTMLSelectElement | null)?.value || 'PENDIENTE');
+    const title = String((document.getElementById('taskTitleIn') as HTMLInputElement | null)?.value || '').trim();
+    const dueDate = String((document.getElementById('taskDueIn') as HTMLInputElement | null)?.value || todayISO()).slice(0, 10);
+    const notes = String((document.getElementById('taskNotesIn') as HTMLTextAreaElement | null)?.value || '').trim();
+    const errEl = document.getElementById('taskModalErr');
+
+    if (!title) {
+      if (errEl) errEl.textContent = 'Escribe un título corto para la tarea.';
+      return;
+    }
+    if (linkType === 'CLIENTE' && !clientCode) {
+      if (errEl) errEl.textContent = 'Selecciona un cliente o cambia el vínculo a Motodrive.';
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    if (id) {
+      const target = (State.asesorTasks || []).find((t: AsesorTask) => t.id === id);
+      if (target) {
+        target.linkType = linkType;
+        target.clientCode = clientCode;
+        target.clientName = clientName;
+        target.category = category;
+        target.priority = priority;
+        target.status = status;
+        target.title = title;
+        target.dueDate = dueDate;
+        target.notes = notes;
+        target.completedAt = status === 'COMPLETADA' ? target.completedAt || nowIso : '';
+        target.updatedAt = nowIso;
+        target.editedIn = 'APP';
+      }
+      toast('Tarea actualizada');
+    } else {
+      const seq = Number(State.asesorTasksMeta.seq) || 1;
+      State.asesorTasksMeta.seq = seq + 1;
+      const newTask: AsesorTask = {
+        id: `T-${Date.now()}-${seq}`,
+        seq,
+        linkType,
+        clientCode,
+        clientName,
+        category,
+        title,
+        notes,
+        priority,
+        status,
+        dueDate,
+        createdAt: nowIso,
+        completedAt: status === 'COMPLETADA' ? nowIso : '',
+        updatedAt: nowIso,
+        editedIn: 'APP',
+      };
+      State.asesorTasks.unshift(newTask);
+      toast('Tarea guardada');
+    }
+
+    persistAsesorTasks(true);
+    closeModal();
+    renderTabContent();
+    void syncAsesorTasksWithCloud(true);
+  }
+
+  function toggleAsesorTaskDone(taskId: string) {
+    const t = (State.asesorTasks || []).find((x: AsesorTask) => x.id === taskId && !x.deleted);
+    if (!t) return;
+    const nowIso = new Date().toISOString();
+    if (t.status === 'COMPLETADA') {
+      t.status = 'PENDIENTE';
+      t.completedAt = '';
+      toast('Tarea reabierta');
+    } else {
+      t.status = 'COMPLETADA';
+      t.completedAt = nowIso;
+      playUploadSuccessSound();
+      toast('✅ Tarea completada');
+    }
+    t.updatedAt = nowIso;
+    t.editedIn = 'APP';
+    persistAsesorTasks(true);
+    renderTabContent();
+    void syncAsesorTasksWithCloud(true);
+  }
+
+  function rescheduleAsesorTaskTomorrow(taskId: string) {
+    const t = (State.asesorTasks || []).find((x: AsesorTask) => x.id === taskId && !x.deleted);
+    if (!t) return;
+    const nextBiz = getNextMxBusinessDayISO(todayISO());
+    t.dueDate = nextBiz;
+    t.updatedAt = new Date().toISOString();
+    t.editedIn = 'APP';
+    persistAsesorTasks(true);
+    toast(`Reprogramada para ${formatDMY(nextBiz)}`);
+    renderTabContent();
+    void syncAsesorTasksWithCloud(true);
+  }
+
+  function deleteAsesorTaskConfirm(taskId: string) {
+    const t = (State.asesorTasks || []).find((x: AsesorTask) => x.id === taskId && !x.deleted);
+    if (!t) return;
+    openModal(`
+      <div class="sec-head"><h3 class="sec-title">Eliminar tarea</h3><button type="button" class="btn btn-sec btn-sm" onclick="closeModal()">✕</button></div>
+      <p style="font-size:13px;color:var(--muted);margin:0 0 12px 0">¿Seguro que deseas eliminar <b>${esc(t.title)}</b>? Se reflejará también en la nube al sincronizar.</p>
+      <div class="grid-2">
+        <button type="button" class="btn btn-sec" onclick="closeModal()">Cancelar</button>
+        <button type="button" class="btn btn-danger" onclick="deleteAsesorTaskNow('${esc(t.id)}')">Eliminar</button>
+      </div>
+    `);
+  }
+
+  function deleteAsesorTaskNow(taskId: string) {
+    const t = (State.asesorTasks || []).find((x: AsesorTask) => x.id === taskId);
+    if (!t) return closeModal();
+    t.deleted = true;
+    t.updatedAt = new Date().toISOString();
+    t.editedIn = 'APP';
+    persistAsesorTasks(true);
+    closeModal();
+    toast('Tarea eliminada');
+    renderTabContent();
+    void syncAsesorTasksWithCloud(true);
+  }
+
+  function copyJornadaSummary() {
+    const todayIso = todayISO();
+    const live = (State.asesorTasks || []).filter((t: AsesorTask) => !t.deleted).sort(sortTasksByPriorityAndDue);
+    const overdue = live.filter((t: AsesorTask) => classifyTaskForJornada(t, todayIso) === 'OVERDUE');
+    const today = live.filter((t: AsesorTask) => classifyTaskForJornada(t, todayIso) === 'TODAY');
+    const done = live.filter((t: AsesorTask) => classifyTaskForJornada(t, todayIso) === 'DONE_TODAY');
+    const txt = buildJornadaClipboardText(todayIso, overdue, today, done, getAsesorAdvisorName(), formatDMY);
+    copyText(txt, 'Resumen de Jornada de Hoy copiado');
   }
 
   /* ============================================================================
@@ -4147,15 +4889,24 @@ async function copyTxt(){
   function renderCobranza() {
     const overdueBadgeCount = (State.mailLog || []).filter((e: any) => getMailLogFinanceSla(e).overdue).length;
     const alertsBadge = overdueBadgeCount
-      ? ` <span style="display:inline-block;margin-left:4px;padding:1px 6px;border-radius:999px;font-size:10.5px;font-weight:800;line-height:1.25;background:${State.cobSub === 'ALERTAS' ? '#fff' : 'var(--red-bg)'};color:${State.cobSub === 'ALERTAS' ? 'var(--red-text)' : 'var(--red-text)'}">${overdueBadgeCount}</span>`
+      ? ` <span style="display:inline-block;margin-left:4px;padding:1px 6px;border-radius:999px;font-size:10.5px;font-weight:800;line-height:1.25;background:${State.cobSub === 'ALERTAS' ? '#fff' : 'var(--red-bg)'};color:var(--red-text)">${overdueBadgeCount}</span>`
+      : '';
+    const controlOverdueCount = (State.asesorLedger || []).filter((r: AsesorLedgerRow) => computeAsesorPayMetrics(r).overdue).length;
+    const controlBadge = controlOverdueCount
+      ? ` <span style="display:inline-block;margin-left:4px;padding:1px 6px;border-radius:999px;font-size:10.5px;font-weight:800;line-height:1.25;background:${State.cobSub === 'CONTROL' ? '#fff' : 'var(--red-bg)'};color:var(--red-text)">${controlOverdueCount}</span>`
       : '';
     const header = `
       <div class="legend-banner mod-banner-cobranza"><div class="mod-banner-left">${modIconTile('cobranza')}<div><b>Última carga (Cobranza):</b> <span style="color:var(--muted)">${esc(State.meta.cobMeta || '')}</span></div></div><span class="badge b-purple">Cobranza</span></div>
-      <div class="seg-tabs">
-        <button class="seg-tab ${State.cobSub === 'FILTRO' ? 'active' : ''}" onclick="State.cobSub='FILTRO';renderTabContent()">Documentos por Cobrar</button>
-        <button class="seg-tab ${State.cobSub === 'CORREO' ? 'active' : ''}" onclick="State.cobSub='CORREO';renderTabContent()">Tabla para Correo</button>
-        <button class="seg-tab ${State.cobSub === 'ALERTAS' ? 'active' : ''}" onclick="State.cobSub='ALERTAS';renderTabContent()">Alertas Finanzas${alertsBadge}</button>
+      <div class="seg-tabs cob-subtabs">
+        <button class="seg-tab ${State.cobSub === 'FILTRO' ? 'active' : ''}" onclick="State.cobSub='FILTRO';saveWorkspaceSnapshotNow();renderTabContent()">Documentos por Cobrar</button>
+        <button class="seg-tab ${State.cobSub === 'CORREO' ? 'active' : ''}" onclick="State.cobSub='CORREO';saveWorkspaceSnapshotNow();renderTabContent()">Tabla para Correo</button>
+        <button class="seg-tab ${State.cobSub === 'CONTROL' ? 'active' : ''}" onclick="State.cobSub='CONTROL';saveWorkspaceSnapshotNow();renderTabContent()">Control de Entregas${controlBadge}</button>
+        <button class="seg-tab ${State.cobSub === 'ALERTAS' ? 'active' : ''}" onclick="State.cobSub='ALERTAS';saveWorkspaceSnapshotNow();renderTabContent()">Alertas Finanzas${alertsBadge}</button>
       </div>`;
+
+    if (State.cobSub === 'CONTROL') {
+      return header + renderAsesorControl();
+    }
 
     if (State.cobSub === 'ALERTAS') {
       return header + `<div id="finAlertsArea">${renderFinanceAlertsPanelHtml()}</div>`;
@@ -9047,6 +9798,8 @@ async function copyTxt(){
         }
       }
       syncAndroidWidget();
+      updateNotificationBellBadge();
+      void refreshAndroidScheduledNotifications();
       if (!opts?.quiet) {
         playUploadSuccessSound();
         renderTabContent();
@@ -9205,17 +9958,19 @@ async function copyTxt(){
           if (updatedCount > 0) playUploadSuccessSound();
           showPendingMorningSyncNotice();
         }
-        if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
-          try {
-            new Notification('MD SUITE MCL V5.3', {
-              body: buildMorningSyncMessage(updatedCount, syncStamp),
-            });
-          } catch {
-            // Ignorar si el navegador bloquea Notification constructor
-          }
+        const syncNotifPrefs = getNotifPrefs();
+        if (syncNotifPrefs.enabled && syncNotifPrefs.sync9am) {
+          void sendSystemNotification({
+            title: 'MD SUITE MCL V5.3',
+            body: buildMorningSyncMessage(updatedCount, syncStamp),
+            tag: 'md-sync-9am',
+            tab: 'cargas',
+          });
         }
+        void refreshAndroidScheduledNotifications();
       } else if (updatedCount > 0) {
         void syncAsesorLedgerWithCloud(true);
+        void refreshAndroidScheduledNotifications();
         if (!silent) playUploadSuccessSound();
         if (isSessionValid()) {
           updateTopBar();
@@ -9566,6 +10321,8 @@ async function copyTxt(){
         </div>`;
       })()}
 
+      <button type="button" class="btn btn-sec btn-sm" style="width:100%;margin-bottom:10px" onclick="openNotificationsModal()">🔔 Notificaciones y Recordatorios (9 a.m. / 10 a.m. / 6 p.m.)</button>
+
       <button class="btn btn-danger" style="width:100%;margin-bottom:10px" onclick="logoutSession()">🚪 Cerrar Sesión (Pedir Usuario y PIN)</button>
 
       <div class="subcard">
@@ -9770,6 +10527,18 @@ async function copyTxt(){
     syncFromDrive,
     syncClientsFromDriveAvance,
     syncAsesorLedgerWithCloud,
+    syncAsesorTasksWithCloud,
+    syncAsesorAllCloud,
+    setAsesorSubTab,
+    openAsesorTaskModal,
+    setTaskModalLinkType,
+    saveAsesorTaskModal,
+    toggleAsesorTaskDone,
+    rescheduleAsesorTaskTomorrow,
+    deleteAsesorTaskConfirm,
+    deleteAsesorTaskNow,
+    renderAsesorTasksListOnly,
+    copyJornadaSummary,
     triggerAsesorBackupNow,
     exportAsesorExcelNow,
     openAsesorCloudScriptModal,
@@ -9779,6 +10548,11 @@ async function copyTxt(){
     openAsesorEditModal,
     saveAsesorEditModal,
     renderAsesorListOnly,
+    openNotificationsModal,
+    enableSystemNotificationsNow,
+    sendTestNotificationNow,
+    toggleNotifPref,
+    openNotifTarget,
     openAppInfoModal,
     clearAppAssetCache,
     unlockAdminKeyGen,
@@ -9802,10 +10576,443 @@ async function copyTxt(){
     currentYM,
   });
 
+  // ---------- Centro de Notificaciones y Recordatorios (Días hábiles MX) ----------
+  let _lastNotifPermState: NotificationPermissionState = 'default';
+
+  function getNoPurchaseClientsInfo(): {count: number; totalClients: number; sampleNames: string[]} {
+    const clients = Array.isArray(State.clients) ? State.clients : [];
+    const sales = Array.isArray(State.sales) ? State.sales : [];
+    if (!clients.length && !sales.length) return {count: 0, totalClients: 0, sampleNames: []};
+
+    const boughtByCode = new Map<string, number>();
+    sales.forEach((s: any) => {
+      const code = String(s.clientCode || '').trim().toUpperCase();
+      if (!code) return;
+      const amt = Number(s.rTot ?? s.realTotal ?? 0) || 0;
+      boughtByCode.set(code, (boughtByCode.get(code) || 0) + amt);
+    });
+
+    const missing: string[] = [];
+    const seen = new Set<string>();
+    const sourceList = clients.length ? clients : sales;
+    sourceList.forEach((c: any) => {
+      const code = String(c.code || c.clientCode || '').trim().toUpperCase();
+      if (!code || seen.has(code)) return;
+      seen.add(code);
+      if ((boughtByCode.get(code) || 0) <= 0) {
+        missing.push(String(c.name || c.clientName || code).trim());
+      }
+    });
+    return {
+      count: missing.length,
+      totalClients: seen.size,
+      sampleNames: missing.slice(0, 4),
+    };
+  }
+
+  function getTodayGuidesSummary(): {todayCount: number; pendingGuidesCount: number} {
+    const today = todayISO();
+    const shipments = Array.isArray(State.shipments) ? State.shipments : [];
+    const todayCount = shipments.filter((s: any) => String(s.shipDate || '').slice(0, 10) === today).length;
+    const ledger = Array.isArray(State.asesorLedger) ? State.asesorLedger : [];
+    const pendingGuidesCount = ledger.filter((r: AsesorLedgerRow) => r.status === 'PAGADO' || r.status === 'PLAN_PISO').length;
+    return {todayCount, pendingGuidesCount};
+  }
+
+  function buildNotificationCenterItems(): Array<{
+    id: string;
+    icon: string;
+    tone: 'ok' | 'warn' | 'err' | 'info';
+    title: string;
+    desc: string;
+    tab: string;
+    action?: string;
+    count?: number;
+  }> {
+    const prefs = getNotifPrefs();
+    const items: Array<{
+      id: string;
+      icon: string;
+      tone: 'ok' | 'warn' | 'err' | 'info';
+      title: string;
+      desc: string;
+      tab: string;
+      action?: string;
+      count?: number;
+    }> = [];
+    if (!prefs.enabled) return items;
+
+    const today = todayISO();
+    const noBuy = getNoPurchaseClientsInfo();
+    const guides = getTodayGuidesSummary();
+    const ledger = Array.isArray(State.asesorLedger) ? State.asesorLedger : [];
+    const overdue48 = ledger.filter((r: AsesorLedgerRow) => computeAsesorPayMetrics(r).overdue).length;
+
+    if (prefs.sync9am && State.meta.autoSync9amDate === today) {
+      items.push({
+        id: 'sync9am',
+        icon: '🔄',
+        tone: 'ok',
+        title: 'Sincronización automática 9:00 a.m.',
+        desc: buildMorningSyncMessage(Number(State.meta.autoSync9amCount) || 0, String(State.meta.autoSync9amStamp || '')),
+        tab: 'cargas',
+      });
+    }
+
+    if (prefs.noPurchase10am && noBuy.count > 0) {
+      items.push({
+        id: 'noPurchase10am',
+        icon: '👥',
+        tone: 'warn',
+        title: `${noBuy.count} cliente${noBuy.count === 1 ? '' : 's'} sin compras en el mes`,
+        desc: `Recordatorio L–V 10:00 a.m.${noBuy.sampleNames.length ? ` · Ej: ${noBuy.sampleNames.join(', ')}` : ''}`,
+        tab: 'ventas',
+        count: noBuy.count,
+      });
+    }
+
+    if (prefs.guides6pm && (guides.todayCount > 0 || (isMxBusinessDay() && new Date().getHours() >= 17))) {
+      items.push({
+        id: 'guides6pm',
+        icon: '📦',
+        tone: guides.todayCount > 0 ? 'info' : 'warn',
+        title:
+          guides.todayCount > 0
+            ? `Enviar ${guides.todayCount} guía${guides.todayCount === 1 ? '' : 's'} generada${guides.todayCount === 1 ? '' : 's'} hoy`
+            : 'Recordatorio 6:00 p.m. · Enviar guías a clientes',
+        desc:
+          guides.todayCount > 0
+            ? 'Recordatorio L–V 6:00 p.m. · Confirma que ya se compartieron a tus clientes.'
+            : 'Revisa en Envíos si hay guías generadas hoy pendientes de compartir.',
+        tab: 'envios',
+        count: guides.todayCount || 1,
+      });
+    }
+
+    if (prefs.overdue48h && overdue48 > 0) {
+      items.push({
+        id: 'overdue48h',
+        icon: '⚠️',
+        tone: 'err',
+        title: `${overdue48} entrega${overdue48 === 1 ? '' : 's'} vencida${overdue48 === 1 ? '' : 's'} (+48 h sin pago)`,
+        desc: 'Toca para abrir Cobranza → Control de Entregas filtrado en vencidas.',
+        tab: 'cobranza',
+        action: 'ASESOR_OVERDUE',
+        count: overdue48,
+      });
+    }
+
+    if (prefs.pendingGuides && guides.pendingGuidesCount > 0) {
+      items.push({
+        id: 'pendingGuides',
+        icon: '🚚',
+        tone: 'warn',
+        title: `${guides.pendingGuidesCount} entrega${guides.pendingGuidesCount === 1 ? '' : 's'} en espera de guía`,
+        desc: 'Pagadas o Plan Piso pendientes de paquetería enviada.',
+        tab: 'envios',
+        action: 'ENV_ALERTAS',
+        count: guides.pendingGuidesCount,
+      });
+    }
+
+    const tasksLive = (State.asesorTasks || []).filter((t: AsesorTask) => !t.deleted);
+    const overdueTasks = tasksLive.filter((t: AsesorTask) => classifyTaskForJornada(t, today) === 'OVERDUE').length;
+    const todayTasks = tasksLive.filter((t: AsesorTask) => classifyTaskForJornada(t, today) === 'TODAY').length;
+
+    if (prefs.tasksDue && (overdueTasks > 0 || todayTasks > 0)) {
+      items.push({
+        id: 'tasksDue',
+        icon: overdueTasks > 0 ? '🔥' : '🗓️',
+        tone: overdueTasks > 0 ? 'err' : 'info',
+        title: `Jornada: ${overdueTasks > 0 ? `${overdueTasks} vencida${overdueTasks === 1 ? '' : 's'} · ` : ''}${todayTasks} para hoy`,
+        desc: 'Toca para abrir Asesor → Jornada de Hoy y dar seguimiento.',
+        tab: 'asesor',
+        action: 'ASESOR_JORNADA',
+        count: overdueTasks + todayTasks,
+      });
+    }
+
+    if (prefs.backupErrors && State.asesorMeta?.lastSyncError) {
+      items.push({
+        id: 'backupError',
+        icon: '☁️',
+        tone: 'err',
+        title: 'Respaldo de Asesor pendiente en nube',
+        desc: String(State.asesorMeta.lastSyncError).slice(0, 110),
+        tab: 'asesor',
+      });
+    }
+
+    return items;
+  }
+
+  function updateNotificationBellBadge() {
+    const badge = document.getElementById('notifBadge');
+    if (!badge) return;
+    const count = buildNotificationCenterItems().filter((x) => x.tone !== 'ok').length;
+    if (count > 0) {
+      badge.textContent = count > 9 ? '9+' : String(count);
+      badge.classList.remove('hidden');
+    } else {
+      badge.textContent = '0';
+      badge.classList.add('hidden');
+    }
+  }
+
+  async function refreshAndroidScheduledNotifications() {
+    if (!isAndroidNative()) return;
+    const noBuy = getNoPurchaseClientsInfo();
+    const guides = getTodayGuidesSummary();
+    await scheduleAndroidBusinessNotifications({
+      prefs: getNotifPrefs(),
+      noPurchaseCount: noBuy.count,
+      todayGuidesCount: guides.todayCount,
+      pendingGuidesCount: guides.pendingGuidesCount,
+    });
+  }
+
+  function maybeRunScheduledReminders() {
+    const prefs = getNotifPrefs();
+    if (!prefs.enabled) return;
+    if (!isMxBusinessDay()) return;
+    if (isSessionValid() && State.auth?.isDemo) return;
+
+    const now = new Date();
+    const hr = now.getHours();
+    const today = todayISO();
+    const fired = getNotifFiredMap();
+
+    // 1) Días hábiles 10:00 a.m. · Clientes sin compras en el mes
+    if (prefs.noPurchase10am && hr >= 10 && fired.noPurchase10am !== today) {
+      markNotifFired('noPurchase10am', today);
+      const info = getNoPurchaseClientsInfo();
+      const body =
+        info.count > 0
+          ? `Tienes ${info.count} cliente${info.count === 1 ? '' : 's'} sin compras en el mes${info.sampleNames.length ? ` (${info.sampleNames.slice(0, 3).join(', ')})` : ''}.`
+          : 'Revisa en Ventas qué clientes aún no han realizado compras este mes.';
+      if (isSessionValid()) toast(`👥 10:00 a.m. · ${body}`, 6500);
+      void sendSystemNotification({
+        title: 'MD SUITE · Clientes sin compras (10:00 a.m.)',
+        body,
+        tag: `md-nobuy-${today}`,
+        tab: 'ventas',
+      });
+    }
+
+    // 2) Días hábiles 6:00 p.m. (18:00) · Recordar enviar guías generadas a clientes
+    if (prefs.guides6pm && hr >= 18 && fired.guides6pm !== today) {
+      markNotifFired('guides6pm', today);
+      const g = getTodayGuidesSummary();
+      const body =
+        g.todayCount > 0
+          ? `Recuerda enviar a tus clientes las ${g.todayCount} guía${g.todayCount === 1 ? '' : 's'} generada${g.todayCount === 1 ? '' : 's'} hoy.`
+          : g.pendingGuidesCount > 0
+            ? `Recuerda enviar las guías generadas a tus clientes (${g.pendingGuidesCount} entrega${g.pendingGuidesCount === 1 ? '' : 's'} pagada/plan piso en seguimiento).`
+            : 'Recuerda enviar las guías de paquetería generadas hoy a tus clientes.';
+      if (isSessionValid()) toast(`📦 6:00 p.m. · ${body}`, 6500);
+      void sendSystemNotification({
+        title: 'MD SUITE · Enviar guías generadas (6:00 p.m.)',
+        body,
+        tag: `md-guides-${today}`,
+        tab: 'envios',
+      });
+    }
+
+    updateNotificationBellBadge();
+  }
+
+  function openNotifTarget(tab: string, action = '') {
+    closeModal();
+    if (action === 'ASESOR_OVERDUE') {
+      State.cobSub = 'CONTROL';
+      State.asesorFilterStatus = 'OVERDUE';
+    } else if (action === 'ASESOR_JORNADA') {
+      State.asesorSub = 'JORNADA';
+    } else if (action === 'ENV_ALERTAS') {
+      State.envSub = 'ALERTAS';
+    }
+    selectTab(tab || 'asesor');
+  }
+
+  async function enableSystemNotificationsNow() {
+    const perm = await requestNotificationPermission();
+    _lastNotifPermState = perm;
+    if (perm === 'granted') {
+      await refreshAndroidScheduledNotifications();
+      toast('✅ Notificaciones activadas correctamente');
+      void sendSystemNotification({
+        title: 'MD SUITE MCL V5.3',
+        body: 'Notificaciones activadas: recibirás tus recordatorios hábiles de 9:00 a.m., 10:00 a.m. y 6:00 p.m.',
+        tag: 'md-notif-enabled',
+        tab: 'asesor',
+      });
+    } else if (perm === 'denied') {
+      toast('Permiso bloqueado. Habilítalo desde los ajustes del navegador o del teléfono.');
+    } else if (perm === 'unsupported') {
+      toast('En iOS, primero agrega la app a tu Pantalla de Inicio (Safari → Compartir).');
+    }
+    openNotificationsModal();
+  }
+
+  async function sendTestNotificationNow() {
+    const ok = await sendSystemNotification({
+      title: 'MD SUITE · Aviso de prueba',
+      body: 'Las notificaciones en este dispositivo están funcionando correctamente.',
+      tag: 'md-notif-test',
+      tab: State.tab || 'asesor',
+    });
+    if (ok) {
+      toast('🔔 Notificación de prueba enviada');
+    } else {
+      toast('Primero activa el permiso de notificaciones en este dispositivo.');
+    }
+  }
+
+  function toggleNotifPref(key: keyof NotificationPrefs) {
+    const cur = getNotifPrefs();
+    const next = saveNotifPrefs({[key]: !cur[key]} as Partial<NotificationPrefs>);
+    updateNotificationBellBadge();
+    void refreshAndroidScheduledNotifications();
+    if (next.enabled && key === 'enabled') {
+      void refreshAndroidScheduledNotifications();
+    }
+    openNotificationsModal();
+  }
+
+  function renderNotificationsModalHtml(perm: NotificationPermissionState): string {
+    const prefs = getNotifPrefs();
+    const items = buildNotificationCenterItems();
+    const permBadge =
+      perm === 'granted'
+        ? '<span class="badge b-ok">Activas en equipo</span>'
+        : perm === 'denied'
+          ? '<span class="badge b-err">Bloqueadas</span>'
+          : perm === 'unsupported'
+            ? '<span class="badge b-warn">Solo en app</span>'
+            : '<span class="badge b-neutral">Sin permiso</span>';
+
+    const mkSwitch = (key: keyof NotificationPrefs, title: string, desc: string, active: boolean, disabled = false) => `
+      <div class="switch-row ${disabled ? 'disabled' : ''}">
+        <div class="switch-meta">
+          <div class="switch-title">${title}</div>
+          <div class="switch-desc">${desc}</div>
+        </div>
+        <button type="button" role="switch" aria-checked="${active}" class="md-switch ${active ? 'on' : ''}" onclick="toggleNotifPref('${key}')">
+          <span class="md-switch-thumb"></span>
+        </button>
+      </div>`;
+
+    return `
+      <div class="sec-head">
+        <div>
+          <h3 class="sec-title">🔔 NOTIFICACIONES Y RECORDATORIOS</h3>
+          <div style="font-size:11.5px;color:var(--muted)">Días hábiles MX (L–V, sin festivos oficiales)</div>
+        </div>
+        <button type="button" class="btn btn-sec btn-sm" onclick="closeModal()">✕</button>
+      </div>
+
+      <div class="subcard notif-perm-card">
+        <div class="sec-head" style="margin-bottom:6px">
+          <b class="head-font">PERMISO DEL DISPOSITIVO</b>
+          ${permBadge}
+        </div>
+        <div style="font-size:12px;color:var(--muted);line-height:1.45;margin-bottom:8px">
+          ${
+            perm === 'granted'
+              ? isAndroidNative()
+                ? 'APK Android listo: los recordatorios de 9:00 a.m., 10:00 a.m. y 6:00 p.m. están programados incluso con la app cerrada.'
+                : 'Navegador / PWA habilitado para avisos del sistema vía Service Worker.'
+              : perm === 'denied'
+                ? 'El permiso está bloqueado en ajustes del navegador/teléfono. Habilítalo para recibir avisos del sistema.'
+                : perm === 'unsupported'
+                  ? 'En iPhone/iPad, las notificaciones push requieren iOS 16.4+ y agregar la app a la pantalla de inicio.'
+                  : 'Activa el permiso para recibir recordatorios del sistema fuera de la barra de avisos.'
+          }
+        </div>
+        <div class="grid-2">
+          ${
+            perm === 'granted'
+              ? `<button type="button" class="btn btn-pri btn-sm" onclick="sendTestNotificationNow()">🔔 Probar aviso</button>`
+              : `<button type="button" class="btn btn-pri btn-sm" onclick="enableSystemNotificationsNow()">✅ Activar permisos</button>`
+          }
+          <button type="button" class="btn btn-sec btn-sm" onclick="closeModal();openAsesorCloudScriptModal()">✉️ Avisos app cerrada</button>
+        </div>
+      </div>
+
+      <div class="subcard">
+        <div class="sec-head" style="margin-bottom:6px">
+          <b class="head-font">ALERTAS ACTIVAS (${items.length})</b>
+        </div>
+        ${
+          items.length
+            ? items
+                .map(
+                  (it) => `
+              <button type="button" class="notif-item tone-${it.tone}" onclick="openNotifTarget('${it.tab}','${it.action || ''}')">
+                <span class="notif-item-ico">${it.icon}</span>
+                <span class="notif-item-meta">
+                  <span class="notif-item-title">${esc(it.title)}</span>
+                  <span class="notif-item-desc">${esc(it.desc)}</span>
+                </span>
+                <span class="notif-item-go">›</span>
+              </button>`,
+                )
+                .join('')
+            : `<div style="font-size:12.5px;color:var(--muted);padding:6px 0">Sin alertas pendientes por ahora.</div>`
+        }
+      </div>
+
+      <div class="subcard">
+        <div class="sec-head" style="margin-bottom:4px">
+          <b class="head-font">RECORDATORIOS PROGRAMADOS</b>
+          <span class="badge ${prefs.enabled ? 'b-ok' : 'b-neutral'}">${prefs.enabled ? 'Activos' : 'Pausados'}</span>
+        </div>
+        ${mkSwitch('enabled', 'Notificaciones generales', 'Interruptor principal del centro de alertas', prefs.enabled)}
+        <div class="divider"></div>
+        ${mkSwitch('sync9am', 'L–V · 9:00 a.m. · Carga automática', 'Aviso al completar la sincronización de Drive', prefs.sync9am, !prefs.enabled)}
+        <div class="divider"></div>
+        ${mkSwitch('noPurchase10am', 'Días hábiles · 10:00 a.m. · Sin compras', 'Recuerda qué clientes no han comprado en el mes', prefs.noPurchase10am, !prefs.enabled)}
+        <div class="divider"></div>
+        ${mkSwitch('guides6pm', 'Días hábiles · 6:00 p.m. · Enviar guías', 'Recuerda enviar las guías generadas a los clientes', prefs.guides6pm, !prefs.enabled)}
+        <div class="divider"></div>
+        ${mkSwitch('overdue48h', 'Entregas +48 h sin pago', 'Alerta en vivo desde Cobranza → Control de Entregas', prefs.overdue48h, !prefs.enabled)}
+        <div class="divider"></div>
+        ${mkSwitch('pendingGuides', 'Pagadas pendientes de guía', 'Seguimiento de confirmaciones de Finanzas', prefs.pendingGuides, !prefs.enabled)}
+        <div class="divider"></div>
+        ${mkSwitch('tasksDue', 'Tareas y Jornada de Hoy', 'Avisa tareas vencidas y pendientes del día en Asesor', prefs.tasksDue, !prefs.enabled)}
+        <div class="divider"></div>
+        ${mkSwitch('backupErrors', 'Respaldos pendientes en nube', 'Avisa si falla una sincronización de Asesor', prefs.backupErrors, !prefs.enabled)}
+      </div>
+
+      <div style="font-size:11px;color:var(--muted);line-height:1.45">
+        <b>Nota multiplataforma:</b> En <b>APK Android</b> las alertas de 9:00 a.m., 10:00 a.m. y 6:00 p.m. suenan aunque la app esté cerrada. En <b>iOS / Web</b> con la app cerrada, usa <i>"Avisos app cerrada"</i> para activar el correo automático desde tu Google Apps Script (<code>instalarRecordatoriosHabiles</code>).
+      </div>
+    `;
+  }
+
+  function openNotificationsModal() {
+    openModal(renderNotificationsModalHtml(_lastNotifPermState));
+    void getNotificationPermissionState().then((perm) => {
+      _lastNotifPermState = perm;
+      const modalBody = document.getElementById('modalBody');
+      const modalRoot = document.getElementById('modalRoot');
+      if (modalBody && modalRoot && !modalRoot.classList.contains('hidden') && modalBody.innerHTML.includes('NOTIFICACIONES Y RECORDATORIOS')) {
+        modalBody.innerHTML = renderNotificationsModalHtml(perm);
+      }
+    });
+  }
+
   // ---------- Arranque ----------
   loadLocalData();
   applyTheme();
-  setInterval(() => void maybeRunScheduledMorningSync(), 60 * 1000);
+  void getNotificationPermissionState().then((perm) => {
+    _lastNotifPermState = perm;
+    void refreshAndroidScheduledNotifications();
+  });
+  setInterval(() => {
+    void maybeRunScheduledMorningSync();
+    maybeRunScheduledReminders();
+  }, 60 * 1000);
   attachButtonClickSoundListener();
   const tabContentEl = document.getElementById('tabContent');
   if (tabContentEl) {
@@ -9825,6 +11032,7 @@ async function copyTxt(){
     else if (document.visibilityState === 'visible') {
       showPendingMorningSyncNotice();
       void maybeRunScheduledMorningSync();
+      maybeRunScheduledReminders();
     }
   });
   window.addEventListener('pagehide', saveWorkspaceSnapshotNow);
@@ -9841,7 +11049,10 @@ async function copyTxt(){
     syncAndroidWidget();
     showPendingMorningSyncNotice();
     void maybeRunScheduledMorningSync();
+    maybeRunScheduledReminders();
+    void refreshAndroidScheduledNotifications();
   });
   renderAuthOrApp();
   void maybeRunScheduledMorningSync();
+  maybeRunScheduledReminders();
 }

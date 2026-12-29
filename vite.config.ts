@@ -5,9 +5,9 @@ import path from 'path';
 import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
-export default defineConfig(() => {
+export default defineConfig(({command}) => {
   return {
-    base: '/MD-SUITE-MCL-V5.3/',
+    base: command === 'serve' ? '/' : '/MD-SUITE-MCL-V5.3/',
     plugins: [
       react(),
       tailwindcss(),

@@ -1,6 +1,16 @@
 /**
  * Helpers del módulo Asesor · Control de Entregas, Estatus, Excel y Apps Script (Google Sheets + Respaldo 9:00 p.m.)
  */
+import {
+  TASK_CATEGORY_META,
+  TASK_PRIORITY_META,
+  TASK_SHEET_HEADERS,
+  TASK_STATUS_META,
+  classifyTaskForJornada,
+  countBusinessDaysOverdue,
+  sortTasksByPriorityAndDue,
+  type AsesorTask,
+} from './asesorTasksHelper';
 
 export type AsesorStatus =
   | 'NUEVO'
@@ -482,7 +492,76 @@ function doPost(e) {
       }
     }
 
-    // 3) Respaldo congelado manual inmediato
+    // 3) Sincronización bidireccional de Tareas y Jornada de Hoy (mismo Google Sheet)
+    if (body.action === 'syncAsesorTasks') {
+      var tLock = LockService.getScriptLock();
+      tLock.waitLock(25000);
+      try {
+        var tss = mdGetOrCreateAsesorSheet_();
+        var tSheet = mdGetOrCreateTasksSheet_(tss);
+        var tHeaders = ${JSON.stringify(TASK_SHEET_HEADERS)};
+        var tColCount = tHeaders.length;
+        var tLast = tSheet.getLastRow();
+        var tRows = tLast > 1 ? tSheet.getRange(2, 1, tLast - 1, tColCount).getValues() : [];
+
+        var tMap = {};
+        var tMaxSeq = 0;
+        tRows.forEach(function(arr, idx) {
+          var o = mdTaskRowToObj_(arr);
+          if (!o.id) return;
+          if (o.seq > tMaxSeq) tMaxSeq = o.seq;
+          tMap[o.id] = { idx: idx, obj: o };
+        });
+
+        var incTasks = Array.isArray(body.tasks) ? body.tasks : [];
+        var tAdded = 0;
+        var tUpdApp = 0;
+        var tUpdCloud = 0;
+        incTasks.forEach(function(inc) {
+          var id = String(inc && inc.id || '').trim();
+          if (!id) return;
+          if (!tMap[id]) {
+            tMaxSeq++;
+            inc.seq = inc.seq && inc.seq > 0 ? inc.seq : tMaxSeq;
+            if (inc.seq > tMaxSeq) tMaxSeq = inc.seq;
+            var nr = mdTaskObjToRow_(inc);
+            tRows.push(nr);
+            tMap[id] = { idx: tRows.length - 1, obj: mdTaskRowToObj_(nr) };
+            tAdded++;
+          } else {
+            var cur = tMap[id];
+            var cTs = new Date(cur.obj.updatedAt || 0).getTime() || 0;
+            var aTs = new Date(inc.updatedAt || 0).getTime() || 0;
+            if (aTs >= cTs) {
+              inc.seq = cur.obj.seq || inc.seq;
+              tRows[cur.idx] = mdTaskObjToRow_(inc);
+              cur.obj = mdTaskRowToObj_(tRows[cur.idx]);
+              tUpdApp++;
+            } else {
+              tUpdCloud++;
+            }
+          }
+        });
+
+        if (tRows.length > 0) {
+          tSheet.getRange(2, 1, tRows.length, tColCount).setValues(tRows);
+        }
+        mdRefreshJornadaSummary_(tss, tRows);
+        return mdJson_({
+          ok: true,
+          url: tss.getUrl(),
+          tasks: tRows.map(mdTaskRowToObj_),
+          added: tAdded,
+          updatedFromApp: tUpdApp,
+          updatedFromCloud: tUpdCloud,
+          updatedAt: new Date().toISOString()
+        });
+      } finally {
+        tLock.releaseLock();
+      }
+    }
+
+    // 4) Respaldo congelado manual inmediato (incluye TABLERO, BD_Entregas, BD_Tareas y RESUMEN_JORNADA)
     if (body.action === 'backupAsesorNow') {
       var res = createDailyAsesorBackupSnapshot();
       return mdJson_(res);
@@ -494,18 +573,118 @@ function doPost(e) {
   }
 }
 
-// Si editas cualquier celda en BD_Entregas desde la nube, se actualiza automáticamente su fecha para sincronizar con la app
+function mdGetOrCreateTasksSheet_(ss) {
+  var headers = ${JSON.stringify(TASK_SHEET_HEADERS)};
+  var sh = ss.getSheetByName('BD_Tareas');
+  if (!sh) {
+    sh = ss.insertSheet('BD_Tareas');
+    sh.getRange(1, 1, 1, headers.length).setValues([headers]);
+    sh.getRange(1, 1, 1, headers.length)
+      .setBackground('#0F766E')
+      .setFontColor('#FFFFFF')
+      .setFontWeight('bold');
+    sh.setFrozenRows(1);
+    sh.autoResizeColumns(1, headers.length);
+  }
+  return sh;
+}
+
+function mdTaskObjToRow_(t) {
+  return [
+    Number(t.seq) || 0,
+    String(t.id || ''),
+    String(t.linkType || 'CLIENTE'),
+    String(t.clientCode || ''),
+    String(t.clientName || ''),
+    String(t.category || 'OTRO'),
+    String(t.title || ''),
+    String(t.priority || 'MEDIA'),
+    String(t.status || 'PENDIENTE'),
+    String(t.dueDate || ''),
+    String(t.createdAt || ''),
+    String(t.completedAt || ''),
+    String(t.notes || ''),
+    String(t.updatedAt || new Date().toISOString()),
+    String(t.editedIn || 'APP'),
+    t.deleted ? 'SÍ' : 'NO'
+  ];
+}
+
+function mdTaskRowToObj_(arr) {
+  var tz = Session.getScriptTimeZone() || 'America/Mexico_City';
+  var fmtDate = function(v) {
+    if (!v) return '';
+    if (v instanceof Date) return Utilities.formatDate(v, tz, 'yyyy-MM-dd');
+    return String(v).slice(0, 10);
+  };
+  return {
+    seq: Number(arr[0]) || 0,
+    id: String(arr[1] || '').trim(),
+    linkType: String(arr[2] || 'CLIENTE').toUpperCase() === 'MOTODRIVE' ? 'MOTODRIVE' : 'CLIENTE',
+    clientCode: String(arr[3] || '').trim(),
+    clientName: String(arr[4] || '').trim(),
+    category: String(arr[5] || 'OTRO').trim(),
+    title: String(arr[6] || '').trim(),
+    priority: String(arr[7] || 'MEDIA').trim().toUpperCase(),
+    status: String(arr[8] || 'PENDIENTE').trim().toUpperCase(),
+    dueDate: fmtDate(arr[9]),
+    createdAt: String(arr[10] || ''),
+    completedAt: String(arr[11] || ''),
+    notes: String(arr[12] || ''),
+    updatedAt: String(arr[13] || ''),
+    editedIn: String(arr[14] || 'APP'),
+    deleted: String(arr[15] || '').toUpperCase() === 'SÍ' || String(arr[15] || '').toUpperCase() === 'SI'
+  };
+}
+
+function mdRefreshJornadaSummary_(ss, taskRows) {
+  var tz = Session.getScriptTimeZone() || 'America/Mexico_City';
+  var today = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd');
+  var sh = ss.getSheetByName('RESUMEN_JORNADA');
+  if (!sh) sh = ss.insertSheet('RESUMEN_JORNADA');
+  sh.clear();
+  var objs = (taskRows || []).map(mdTaskRowToObj_).filter(function(t) { return t.id && !t.deleted; });
+  var overdue = objs.filter(function(t) { return t.status !== 'COMPLETADA' && t.status !== 'CANCELADA' && t.dueDate && t.dueDate < today; });
+  var forToday = objs.filter(function(t) { return t.status !== 'COMPLETADA' && t.status !== 'CANCELADA' && t.dueDate === today; });
+  var doneToday = objs.filter(function(t) { return t.status === 'COMPLETADA' && String(t.completedAt || '').slice(0, 10) === today; });
+  var aoa = [
+    ['MD SUITE MCL V5.3 · JORNADA DE HOY', today],
+    ['Asesor', MD_ADVISOR],
+    ['Vencidas (arrastre automático)', overdue.length],
+    ['Pendientes para hoy', forToday.length],
+    ['Completadas hoy', doneToday.length],
+    [],
+    ['Grupo', 'Prioridad', 'Categoría', 'Cliente / Motodrive', 'Título', 'Fecha Compromiso', 'Estatus', 'Notas']
+  ];
+  overdue.forEach(function(t) { aoa.push(['VENCIDA', t.priority, t.category, t.clientName || 'Motodrive', t.title, t.dueDate, t.status, t.notes]); });
+  forToday.forEach(function(t) { aoa.push(['HOY', t.priority, t.category, t.clientName || 'Motodrive', t.title, t.dueDate, t.status, t.notes]); });
+  doneToday.forEach(function(t) { aoa.push(['COMPLETADA HOY', t.priority, t.category, t.clientName || 'Motodrive', t.title, t.dueDate, t.status, t.notes]); });
+  sh.getRange(1, 1, aoa.length, 8).setValues(aoa.map(function(r) {
+    while (r.length < 8) r.push('');
+    return r;
+  }));
+  sh.getRange(1, 1, 1, 8).setBackground('#091E3A').setFontColor('#FFFFFF').setFontWeight('bold');
+  sh.getRange(7, 1, 1, 8).setBackground('#0F766E').setFontColor('#FFFFFF').setFontWeight('bold');
+}
+
+// Si editas cualquier celda en BD_Entregas o BD_Tareas desde la nube, se actualiza automáticamente su fecha para sincronizar con la app
 function mdOnAsesorEdit(e) {
   try {
     if (!e || !e.range) return;
     var sh = e.range.getSheet();
-    if (sh.getName() !== 'BD_Entregas') return;
+    var name = sh.getName();
     var row = e.range.getRow();
     var col = e.range.getColumn();
-    if (row < 2 || col >= 24) return;
-    if (col === 10) sh.getRange(row, 11).setValue('MANUAL');
-    sh.getRange(row, 24).setValue(new Date().toISOString());
-    sh.getRange(row, 25).setValue('NUBE');
+    if (name === 'BD_Entregas') {
+      if (row < 2 || col >= 24) return;
+      if (col === 10) sh.getRange(row, 11).setValue('MANUAL');
+      sh.getRange(row, 24).setValue(new Date().toISOString());
+      sh.getRange(row, 25).setValue('NUBE');
+    } else if (name === 'BD_Tareas') {
+      if (row < 2 || col >= 14) return;
+      sh.getRange(row, 14).setValue(new Date().toISOString());
+      sh.getRange(row, 15).setValue('NUBE');
+    }
   } catch (err) {}
 }
 
@@ -549,6 +728,127 @@ function instalarRespaldoDiario9PM() {
     .onEdit()
     .create();
   return 'Respaldo diario 9:00 p.m. y detección de ediciones en la nube activados.';
+}
+
+// ---------- Recordatorios automáticos en días hábiles MX (correo con la app cerrada) ----------
+function mdNthMondayIso_(year, month0, nth) {
+  var first = new Date(year, month0, 1);
+  var offset = (8 - first.getDay()) % 7;
+  var day = 1 + offset + (nth - 1) * 7;
+  var mm = ('0' + (month0 + 1)).slice(-2);
+  var dd = ('0' + day).slice(-2);
+  return year + '-' + mm + '-' + dd;
+}
+
+function mdIsMxBusinessDay_(d) {
+  var tz = Session.getScriptTimeZone() || 'America/Mexico_City';
+  var dayNum = Number(Utilities.formatDate(d, tz, 'u')); // 1=Lun .. 7=Dom
+  if (dayNum < 1 || dayNum > 5) return false;
+  var iso = Utilities.formatDate(d, tz, 'yyyy-MM-dd');
+  var year = Number(iso.slice(0, 4));
+  var holidays = [
+    year + '-01-01',
+    mdNthMondayIso_(year, 1, 1),
+    mdNthMondayIso_(year, 2, 3),
+    year + '-05-01',
+    year + '-09-16',
+    mdNthMondayIso_(year, 10, 3),
+    year + '-12-25'
+  ];
+  if (year >= 2024 && (year - 2024) % 6 === 0) holidays.push(year + '-10-01');
+  return holidays.indexOf(iso) === -1;
+}
+
+function mdGetOwnerEmail_() {
+  return Session.getEffectiveUser().getEmail() || Session.getActiveUser().getEmail();
+}
+
+function sendDailyNoPurchaseReminder10AM() {
+  var now = new Date();
+  if (!mdIsMxBusinessDay_(now)) return;
+  var to = mdGetOwnerEmail_();
+  if (!to) return;
+  var ss = mdGetOrCreateAsesorSheet_();
+  var bd = ss.getSheetByName('BD_Entregas');
+  var activeClients = {};
+  var tz = Session.getScriptTimeZone() || 'America/Mexico_City';
+  var ym = Utilities.formatDate(now, tz, 'yyyy-MM');
+  var monthDocs = 0;
+  if (bd && bd.getLastRow() > 1) {
+    var vals = bd.getRange(2, 1, bd.getLastRow() - 1, 25).getValues();
+    vals.forEach(function(r) {
+      var docDate = String(r[6] || '');
+      var cli = String(r[3] || '').trim();
+      if (docDate.indexOf(ym) === 0 && cli) {
+        activeClients[cli] = true;
+        monthDocs++;
+      }
+    });
+  }
+  var subject = 'MD SUITE · Recordatorio 10:00 a.m. · Clientes sin compras del mes';
+  var body =
+    'Buenos días.\\n\\n' +
+    'Recordatorio automático (días hábiles 10:00 a.m.):\\n' +
+    'Revisa en MD SUITE → Ventas qué clientes aún no han realizado compras en el mes (' + ym + ').\\n\\n' +
+    'Resumen en tu tablero de entregas del mes:\\n' +
+    '• Entregas registradas: ' + monthDocs + '\\n' +
+    '• Clientes con movimiento este mes: ' + Object.keys(activeClients).length + '\\n\\n' +
+    'Abrir tablero en Google Sheets: ' + ss.getUrl();
+  MailApp.sendEmail(to, subject, body);
+}
+
+function sendDailyGuidesReminder6PM() {
+  var now = new Date();
+  if (!mdIsMxBusinessDay_(now)) return;
+  var to = mdGetOwnerEmail_();
+  if (!to) return;
+  var ss = mdGetOrCreateAsesorSheet_();
+  var bd = ss.getSheetByName('BD_Entregas');
+  var pendingGuides = 0;
+  var todaySentGuides = 0;
+  var tz = Session.getScriptTimeZone() || 'America/Mexico_City';
+  var today = Utilities.formatDate(now, tz, 'yyyy-MM-dd');
+  if (bd && bd.getLastRow() > 1) {
+    var vals = bd.getRange(2, 1, bd.getLastRow() - 1, 25).getValues();
+    vals.forEach(function(r) {
+      var st = String(r[9] || '').toUpperCase();
+      var gDate = String(r[15] || '');
+      if (st === 'PAGADO' || st === 'PLAN_PISO') pendingGuides++;
+      if (gDate.indexOf(today) === 0) todaySentGuides++;
+    });
+  }
+  var subject = 'MD SUITE · Recordatorio 6:00 p.m. · Enviar guías generadas a clientes';
+  var body =
+    'Buenas tardes.\\n\\n' +
+    'Recordatorio automático (días hábiles 6:00 p.m.):\\n' +
+    'Verifica y envía las guías de paquetería generadas hoy a tus clientes.\\n\\n' +
+    'Estado actual en tu tablero:\\n' +
+    '• Guías registradas hoy (' + today + '): ' + todaySentGuides + '\\n' +
+    '• Entregas pagadas/plan piso en espera de guía: ' + pendingGuides + '\\n\\n' +
+    'Abrir tablero en Google Sheets: ' + ss.getUrl();
+  MailApp.sendEmail(to, subject, body);
+}
+
+// Ejecutar UNA sola vez desde el editor de Apps Script para recibir avisos por correo L–V (10:00 a.m. y 6:00 p.m.) incluso con la app cerrada
+function instalarRecordatoriosHabiles() {
+  var triggers = ScriptApp.getProjectTriggers();
+  triggers.forEach(function(t) {
+    var fn = t.getHandlerFunction();
+    if (fn === 'sendDailyNoPurchaseReminder10AM' || fn === 'sendDailyGuidesReminder6PM') {
+      ScriptApp.deleteTrigger(t);
+    }
+  });
+  ScriptApp.newTrigger('sendDailyNoPurchaseReminder10AM')
+    .timeBased()
+    .everyDays(1)
+    .atHour(10)
+    .create();
+  ScriptApp.newTrigger('sendDailyGuidesReminder6PM')
+    .timeBased()
+    .everyDays(1)
+    .atHour(18)
+    .create();
+  return 'Recordatorios hábiles 10:00 a.m. (clientes sin compra) y 6:00 p.m. (envío de guías) activados.';
 }`;
 }
 
@@ -585,6 +885,8 @@ export function buildAsesorExcelWorkbook(
   allRows: AsesorExcelPayloadRow[],
   selectedMonthKey: string,
   advisorLabel: string,
+  tasks: AsesorTask[] = [],
+  todayIso = '',
 ) {
   const [yStr, mStr] = String(selectedMonthKey || '').split('-');
   const selYear = Number(yStr) || new Date().getFullYear();
@@ -678,8 +980,93 @@ export function buildAsesorExcelWorkbook(
   ];
   xlsxLib.utils.book_append_sheet(wb, wsBd, 'BD_Entregas');
 
+  const safeToday = /^\d{4}-\d{2}-\d{2}$/.test(todayIso)
+    ? todayIso
+    : `${new Date().getFullYear()}-${String(new Date().getMonth() + 1).padStart(2, '0')}-${String(new Date().getDate()).padStart(2, '0')}`;
+  const liveTasks = (tasks || []).filter((t) => !t.deleted).sort(sortTasksByPriorityAndDue);
+  const jOverdue = liveTasks.filter((t) => classifyTaskForJornada(t, safeToday) === 'OVERDUE');
+  const jToday = liveTasks.filter((t) => classifyTaskForJornada(t, safeToday) === 'TODAY');
+  const jDone = liveTasks.filter((t) => classifyTaskForJornada(t, safeToday) === 'DONE_TODAY');
+
+  const jornadaAoa: any[][] = [
+    ['MD SUITE MCL V5.3  |  JORNADA DE HOY', safeToday],
+    ['Asesor:', String(advisorLabel || 'ASESOR').toUpperCase()],
+    ['Vencidas (arrastre):', jOverdue.length, 'Para hoy:', jToday.length, 'Completadas hoy:', jDone.length],
+    [],
+    ['Grupo', 'Días háb. atraso', 'Prioridad', 'Categoría', 'Vínculo', 'Cliente / Motodrive', 'Título', 'Estatus', 'Fecha Compromiso', 'Notas'],
+    ...jOverdue.map((t) => [
+      'VENCIDA',
+      countBusinessDaysOverdue(t.dueDate, safeToday),
+      TASK_PRIORITY_META[t.priority]?.label || t.priority,
+      TASK_CATEGORY_META[t.category]?.label || t.category,
+      t.linkType,
+      t.linkType === 'MOTODRIVE' ? 'Motodrive' : t.clientName || t.clientCode,
+      t.title,
+      TASK_STATUS_META[t.status]?.label || t.status,
+      t.dueDate,
+      t.notes,
+    ]),
+    ...jToday.map((t) => [
+      'HOY',
+      0,
+      TASK_PRIORITY_META[t.priority]?.label || t.priority,
+      TASK_CATEGORY_META[t.category]?.label || t.category,
+      t.linkType,
+      t.linkType === 'MOTODRIVE' ? 'Motodrive' : t.clientName || t.clientCode,
+      t.title,
+      TASK_STATUS_META[t.status]?.label || t.status,
+      t.dueDate,
+      t.notes,
+    ]),
+    ...jDone.map((t) => [
+      'COMPLETADA HOY',
+      0,
+      TASK_PRIORITY_META[t.priority]?.label || t.priority,
+      TASK_CATEGORY_META[t.category]?.label || t.category,
+      t.linkType,
+      t.linkType === 'MOTODRIVE' ? 'Motodrive' : t.clientName || t.clientCode,
+      t.title,
+      TASK_STATUS_META[t.status]?.label || t.status,
+      t.dueDate,
+      t.notes,
+    ]),
+  ];
+  const wsJornada = xlsxLib.utils.aoa_to_sheet(jornadaAoa);
+  wsJornada['!cols'] = [
+    {wch: 16}, {wch: 14}, {wch: 10}, {wch: 16}, {wch: 11}, {wch: 28}, {wch: 30}, {wch: 14}, {wch: 14}, {wch: 30},
+  ];
+  xlsxLib.utils.book_append_sheet(wb, wsJornada, 'Jornada_Hoy');
+
+  const tasksAoa: any[][] = [
+    TASK_SHEET_HEADERS,
+    ...liveTasks.map((t) => [
+      t.seq,
+      t.id,
+      t.linkType,
+      t.clientCode,
+      t.linkType === 'MOTODRIVE' ? 'Motodrive' : t.clientName,
+      TASK_CATEGORY_META[t.category]?.label || t.category,
+      t.title,
+      TASK_PRIORITY_META[t.priority]?.label || t.priority,
+      TASK_STATUS_META[t.status]?.label || t.status,
+      t.dueDate,
+      t.createdAt,
+      t.completedAt,
+      t.notes,
+      t.updatedAt,
+      t.editedIn,
+      t.deleted ? 'SÍ' : 'NO',
+    ]),
+  ];
+  const wsTasks = xlsxLib.utils.aoa_to_sheet(tasksAoa);
+  wsTasks['!cols'] = [
+    {wch: 10}, {wch: 18}, {wch: 11}, {wch: 12}, {wch: 28}, {wch: 16}, {wch: 30}, {wch: 10},
+    {wch: 14}, {wch: 14}, {wch: 20}, {wch: 20}, {wch: 30}, {wch: 20}, {wch: 10}, {wch: 10},
+  ];
+  xlsxLib.utils.book_append_sheet(wb, wsTasks, 'BD_Tareas');
+
   return {
     wb,
-    filename: `Control_Entregas_Asesor_${selYear}-${String(selMonth).padStart(2, '0')}.xlsx`,
+    filename: `Control_Asesor_${selYear}-${String(selMonth).padStart(2, '0')}.xlsx`,
   };
 }

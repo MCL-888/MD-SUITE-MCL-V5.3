@@ -29,7 +29,7 @@ jobs:
 
       - name: Instalar Capacitor y crear proyecto Android
         run: |
-          npm install @capacitor/core@^6.2.0 @capacitor/cli@^6.2.0 @capacitor/android@^6.2.0 --legacy-peer-deps
+          npm install @capacitor/core@^6.2.0 @capacitor/cli@^6.2.0 @capacitor/android@^6.2.0 @capacitor/local-notifications@^6.1.2 --legacy-peer-deps
           rm -f capacitor.config.json capacitor.config.ts
           cat << 'EOF' > capacitor.config.json
           {
@@ -50,8 +50,20 @@ jobs:
           if (!xml.includes("com.microsoft.office.outlook")) {
             const queries = `<queries>\n    <package android:name="com.microsoft.office.outlook" />\n</queries>\n`;
             xml = xml.replace("<application", queries + "<application");
-            fs.writeFileSync(p, xml);
           }
+          const perms = [
+            "android.permission.POST_NOTIFICATIONS",
+            "android.permission.RECEIVE_BOOT_COMPLETED",
+          ];
+          perms.forEach((perm) => {
+            if (!xml.includes(perm)) {
+              xml = xml.replace(
+                "<application",
+                `<uses-permission android:name="${perm}" />\n    <application`
+              );
+            }
+          });
+          fs.writeFileSync(p, xml);
           EOF
 
           cat << 'EOF' > android/app/src/main/java/com/mcl/mdsuite/OutlookMailerPlugin.java

@@ -245,6 +245,17 @@ export default function App() {
             </button>
             <button
               type="button"
+              id="notifBellBtn"
+              className="icon-circle-btn notif-bell-btn"
+              onClick={() => w().openNotificationsModal?.()}
+              title="Notificaciones y recordatorios"
+              aria-label="Notificaciones y recordatorios"
+            >
+              🔔
+              <span id="notifBadge" className="notif-badge hidden">0</span>
+            </button>
+            <button
+              type="button"
               id="soundToggleBtn"
               className="icon-circle-btn"
               onClick={() => w().toggleSoundQuick?.()}
